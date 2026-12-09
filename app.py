@@ -1484,3 +1484,17 @@ with tab6:
         ax_r.set_title(f"Picard Residual (max |∇·u| = {ns['max_div']:.1e} s⁻¹)")
         ax_r.set_xlabel("Iteration"); ax_r.set_ylabel("Rel Velocity Residual"); ax_r.grid(True, which="both", alpha=0.3)
         plt.tight_layout(); st.pyplot(fig_r); plt.close(fig_r)
+# ==============================================================================
+# TAB 7: 2D AXISYMMETRIC NAVIER-STOKES CFD (LAMINAR & TURBULENT) VS TAB 1
+# ==============================================================================
+with tab6:
+    render_documentation_tab(
+        params,
+        mesh,
+        diag,
+        float(t_end_s),
+        show_df,
+        ns=ns,
+        t1_T=t1_T,
+        ns_mode=ns_mode,
+    )                              
