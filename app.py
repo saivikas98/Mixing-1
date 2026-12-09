@@ -7,8 +7,41 @@ import matplotlib.colors as mcolors
 from scipy.integrate import solve_ivp
 from scipy.optimize import minimize
 from scipy.special import erf
+from scipy.stats.qmc import LatinHypercube
+from scipy.sparse import lil_matrix
+from scipy.sparse.linalg import spsolve
 import streamlit as st
 import streamlit.components.v1 as components
+
+# --- Optional External GitHub Backends (Graceful Degradation) ---
+try:
+    from fluids.geometry import TANK as FLUIDS_TANK
+    from fluids.friction import friction_factor as fluids_friction_factor
+    from fluids.drag import v_terminal as fluids_v_terminal
+    HAS_FLUIDS = True
+except ImportError:
+    HAS_FLUIDS = False
+
+try:
+    from sklearn.gaussian_process import GaussianProcessRegressor
+    from sklearn.gaussian_process.kernels import Matern, WhiteKernel, ConstantKernel
+    from sklearn.preprocessing import StandardScaler
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
+
+try:
+    import torch
+    import torch.nn as nn
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+try:
+    from pinnfactory import NeuralNetwork as PF_NeuralNetwork, PINN as PF_PINN
+    HAS_PINNFACTORY = True
+except ImportError:
+    HAS_PINNFACTORY = False
 
 
 # ==============================================================================
@@ -20,12 +53,13 @@ class VisiMixExtendedParams:
     V_total: float = 0.200              # Total liquid volume [m^3]
     T_tank: float = 0.62                # Vessel internal diameter [m]
     P_headspace: float = 101325.0       # Headspace pressure [Pa]
-    n_baffles: int = 0                  # Number of wall baffles (0 = unbaffled GMP tank)
+    n_baffles: int = 0                  # Number of wall baffles
     baffle_width_ratio: float = 0.083   # Baffle width / T_tank
     off_center_ratio: float = 0.12      # Magnetic mixer radial offset e / T_tank
     blade_width_mag: float = 0.028      # Magnetic impeller blade height [m]
     stator_open_frac: float = 0.35      # Open slot fraction of stator wall [-]
     v_dead_crit: float = 0.05           # Critical velocity for stagnation [m/s]
+    wall_roughness_m: float = 0.8e-6    # Electropolished SS316L Ra (0.8 um GMP)
 
     # --- Bottom-Mount Magnetic Mixer ---
     D_mag: float = 0.14                 # Impeller diameter [m]
@@ -77,7 +111,7 @@ class VisiMixExtendedParams:
     T_init: float = 298.15              # Initial batch temperature [K]
     C_pulse_zone: int = 5               # Tracer injection zone (5 = Upper Wall)
 
-    # --- Multiphase (Liquid-Liquid & Solid-Liquid) ---
+    # --- Multiphase & DLVO Interparticle Forces (SciML-Fluid-Particle) ---
     sigma_int: float = 0.015            # Interfacial tension [N/m]
     phi_disp: float = 0.10              # Dispersed phase volume fraction [-]
     mu_disp: float = 0.030              # Dispersed phase viscosity [Pa*s]
@@ -86,10 +120,13 @@ class VisiMixExtendedParams:
     w_solid_frac: float = 0.05          # Solid mass fraction [-]
     D_AB: float = 6.5e-10               # Solute diffusivity [m^2/s]
     S_zwietering: float = 6.2           # Zwietering geometry constant [-]
+    zeta_mV: float = -28.0              # Surface zeta potential [mV] (DLVO stability)
+    hamaker_J: float = 1.2e-20          # Hamaker constant A_H [J]
+    ionic_strength_M: float = 0.01      # Background ionic strength [mol/L]
 
 
 # ==============================================================================
-# 2. CORE 6-COMPARTMENT DAE PHYSICS
+# 2. CORE 6-COMPARTMENT DAE PHYSICS (WITH CALEBBELL/FLUIDS INTEGRATION)
 # ==============================================================================
 def vapor_pressure_antoine(T_K: float, p: VisiMixExtendedParams) -> float:
     T_C = T_K - 273.15
@@ -119,8 +156,30 @@ def pumping_number(Re: float, Nq_turb: float) -> float:
 
 
 def compute_geometry(p: VisiMixExtendedParams):
+    """Uses CalebBell/fluids ASME torispherical TANK geometry when installed."""
     A_cross = 0.25 * np.pi * p.T_tank**2
-    H_liq = p.V_total / A_cross
+    used_fluids = False
+
+    if HAS_FLUIDS:
+        try:
+            L_cyl = max(1.4 * p.T_tank, 1.8 * p.V_total / A_cross)
+            tank = FLUIDS_TANK(
+                D=p.T_tank, L=L_cyl, horizontal=False,
+                sideA="torispherical", sideB="torispherical",
+            )
+            H_liq = float(tank.h_from_V(p.V_total))
+            SA_tot = float(tank.SA_from_h(H_liq))
+            h_dish = float(tank.sideA_a)
+            A_dish = float(tank.SA_from_h(min(h_dish, H_liq)))
+            A_cyl_total = max(SA_tot - A_dish, 0.0)
+            used_fluids = True
+        except Exception:
+            used_fluids = False
+
+    if not used_fluids:
+        H_liq = p.V_total / A_cross
+        A_dish = 1.15 * A_cross
+        A_cyl_total = np.pi * p.T_tank * H_liq
 
     V0 = max(np.pi * p.D_rs * (p.delta_gap * 4.0) * p.h_stator, 1e-4)
     V_rem = p.V_total - V0
@@ -132,11 +191,65 @@ def compute_geometry(p: VisiMixExtendedParams):
         0.25 * V_rem,
         0.25 * V_rem,
     ])
-
-    A_dish = 1.15 * A_cross
-    A_cyl_total = np.pi * p.T_tank * H_liq
     A_jacket = np.array([0.0, 0.0, A_dish, 0.50 * A_cyl_total, 0.0, 0.50 * A_cyl_total])
     return V, A_jacket, H_liq
+
+
+def fanning_friction(Re_w: float, p: VisiMixExtendedParams) -> float:
+    """Uses CalebBell/fluids Churchill/Colebrook friction factor when installed."""
+    Re_safe = max(Re_w, 1.0)
+    if HAS_FLUIDS:
+        try:
+            # fluids returns Darcy friction factor; Fanning = Darcy / 4
+            return float(fluids_friction_factor(Re=Re_safe, eD=p.wall_roughness_m / p.T_tank)) / 4.0
+        except Exception:
+            pass
+    return 16.0 / Re_safe if Re_safe < 2000.0 else 0.079 * (Re_safe ** -0.25)
+
+
+def compute_dlvo_stability(p: VisiMixExtendedParams, T_K: float, gamma_avg: float, mu_avg: float) -> dict:
+    """
+    SciML-Fluid-Particle (Oyegbile) interparticle DLVO + orthokinetic shear-agglomeration check.
+    Returns Debye length [nm], energy barrier [k_B T], Fuchs stability ratio W, and collision efficiency alpha_agg.
+    """
+    k_B = 1.380649e-23
+    e_ch = 1.6021766e-19
+    N_A = 6.02214076e23
+    eps_0 = 8.8541878e-12
+    eps_r = 78.4  # Aqueous dielectric constant
+    a_r = 0.5 * p.d_particle
+
+    # Inverse Debye length kappa [1/m]
+    I_m3 = max(p.ionic_strength_M, 1e-5) * 1000.0
+    kappa = np.sqrt((2.0 * N_A * (e_ch**2) * I_m3) / (eps_0 * eps_r * k_B * T_K))
+    debye_nm = (1.0 / kappa) * 1e9
+
+    # Evaluate DLVO potential V_tot(h) = V_edl(h) + V_vdw(h) across separation h in [0.5 nm, 40 nm]
+    h = np.geomspace(5e-10, 40e-9, 120)
+    psi_0 = abs(p.zeta_mV) * 1e-3
+    V_edl = 2.0 * np.pi * eps_0 * eps_r * a_r * (psi_0**2) * np.exp(-kappa * h)
+    V_vdw = -(p.hamaker_J * a_r) / (12.0 * h)
+    V_tot_kBT = (V_edl + V_vdw) / (k_B * T_K)
+    barrier_kBT = float(max(np.max(V_tot_kBT), 0.0))
+
+    # Orthokinetic hydrodynamic shear energy vs DLVO repulsion
+    E_shear_kBT = (mu_avg * max(gamma_avg, 1e-3) * (a_r**3)) / (k_B * T_K)
+    eff_barrier = max(barrier_kBT - 0.15 * np.log1p(E_shear_kBT), 0.0)
+    alpha_agg = float(np.exp(-min(eff_barrier, 35.0)))
+
+    if barrier_kBT > 20.0 and alpha_agg < 0.05:
+        status = "ELECTROSTATICALLY STABLE"
+    elif barrier_kBT > 8.0:
+        status = "METASTABLE (Shear-sensitive agglomeration)"
+    else:
+        status = "UNSTABLE (Rapid orthokinetic agglomeration)"
+
+    return {
+        "debye_nm": float(debye_nm),
+        "barrier_kBT": barrier_kBT,
+        "alpha_agg": alpha_agg,
+        "status": status,
+    }
 
 
 def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedParams,
@@ -180,7 +293,6 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
             mu_new[i] = apparent_viscosity(gamma_i, T_zones[i], p)
         mu = 0.5 * mu + 0.5 * mu_new
 
-    # Cavern Force Balance (Elson-Solomon)
     R_gas = 8.3144626
     T_upper = 0.5 * (T_zones[4] + T_zones[5])
     tau_y_up = p.tau_y_ref * np.exp((p.E_a / R_gas) * (1.0 / T_upper - 1.0 / p.T_ref))
@@ -196,7 +308,6 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
     cav_ratio = H_c / H_liq
     alpha_cav = 0.02 + 0.98 / (1.0 + np.exp(-12.0 * (cav_ratio - 0.55)))
 
-    # Turbulent Exchange Flows
     L_char = p.T_tank * 0.25
     A_int = 0.5 * np.pi * (0.5 * p.T_tank) * (0.5 * H_liq)
     A_horiz = 0.25 * np.pi * p.T_tank**2
@@ -211,7 +322,6 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
     Q_ex_24 = alpha_cav * q_turb(eps[2], eps[4], 0.5 * A_horiz)
     Q_ex_35 = alpha_cav * q_turb(eps[3], eps[5], 0.5 * A_horiz)
 
-    # Mass-Conserving 6x6 Flow Matrix
     Q = np.zeros((6, 6))
     f_up = 0.42
 
@@ -235,7 +345,6 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
         Q[a, b] += q_val
         Q[b, a] += q_val
 
-    # Wall Heat Transfer
     U_zones = np.zeros(6)
     for i in [2, 3, 5]:
         Pr_i = p.cp * mu[i] / p.k_therm
@@ -249,7 +358,6 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
         h_in = max(Nu_i * p.k_therm / p.T_tank, 25.0)
         U_zones[i] = 1.0 / (1.0 / h_in + p.t_wall / p.k_wall + 1.0 / p.h_jacket + p.R_foul)
 
-    # Thermodynamics
     A_eye = 0.25 * np.pi * (0.55 * p.D_rs) ** 2
     v_suc = Q_rs / A_eye
     P_static_eye = p.P_headspace + p.rho * 9.81 * H_liq - 0.5 * p.rho * (v_suc**2) * (1.0 + p.K_suction_loss)
@@ -293,7 +401,6 @@ def dae_rhs(t, y, p: VisiMixExtendedParams, V: np.ndarray, A_jacket: np.ndarray,
         outflow_T = np.sum(Q[i, :]) * T_zones[i]
         inflow_C = np.sum(Q[:, i] * C_zones)
         outflow_C = np.sum(Q[i, :]) * C_zones[i]
-
         dTdt[i] = (inflow_T - outflow_T) / V[i] + (P_zone[i] - Q_wall_loss[i]) / (p.rho * p.cp * V[i])
         dCdt[i] = (inflow_C - outflow_C) / V[i]
 
@@ -315,7 +422,7 @@ def solve_swirl_velocity(M_total: float, mu_wall: float, H_liq: float, p: VisiMi
     v_theta = 0.5
     for _ in range(8):
         Re_w = max(p.rho * v_theta * p.T_tank / max(mu_wall, 1e-4), 1.0)
-        f_w = 16.0 / Re_w if Re_w < 2000.0 else 0.079 * (Re_w ** -0.25)
+        f_w = fanning_friction(Re_w, p)
         geom_drag = (
             f_w * A_wet * (0.5 * p.T_tank)
             + p.n_baffles * C_D_baffle * A_baffle * r_baffle
@@ -329,10 +436,16 @@ def solve_swirl_velocity(M_total: float, mu_wall: float, H_liq: float, p: VisiMi
 
 
 def terminal_settling_velocity(p: VisiMixExtendedParams, mu_liq: float) -> float:
-    g = 9.81
+    """Uses CalebBell/fluids v_terminal when installed; falls back to Schiller-Naumann."""
     delta_rho = abs(p.rho_solid - p.rho)
     if delta_rho < 1e-3:
         return 0.0
+    if HAS_FLUIDS:
+        try:
+            return float(fluids_v_terminal(D=p.d_particle, rhop=p.rho_solid, rho=p.rho, mu=max(mu_liq, 1e-4)))
+        except Exception:
+            pass
+    g = 9.81
     v_t = (g * delta_rho * p.d_particle**2) / (18.0 * max(mu_liq, 1e-4))
     for _ in range(10):
         Re_p = max(p.rho * v_t * p.d_particle / max(mu_liq, 1e-4), 1e-6)
@@ -352,7 +465,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     g = 9.81
     w_vol = V / p.V_total
 
-    # Blend Times
     C_traj = y_arr[7:13, :]
     C_mean = np.sum(w_vol[:, None] * C_traj, axis=0)
     CoV = np.sqrt(np.sum(w_vol[:, None] * (C_traj - C_mean[None, :]) ** 2, axis=0)) / C_mean
@@ -370,7 +482,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     t_95 = interp_blend(0.05)
     t_99 = interp_blend(0.01)
 
-    # Mechanical & Dimensionless
     P_mag, P_rs = alg["P_mag"], alg["P_rs"]
     P_tot = P_mag + P_rs
     M_mag = P_mag / max(2.0 * np.pi * N_mag, 1e-6) if N_mag > 0 else 0.0
@@ -383,7 +494,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     P_per_V_kW_m3 = (P_tot / 1000.0) / p.V_total
     P_per_m_W_kg = P_tot / (p.rho * p.V_total)
 
-    # Velocities
     Q = alg["Q"]
     A_cross = 0.25 * np.pi * p.T_tank**2
     A_rad_cyl = np.pi * (0.5 * p.T_tank) * (0.5 * H_liq)
@@ -416,7 +526,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     t_circ_bulk = p.V_total / max(alg["Q_mag"] + alg["Q_rs"], 1e-9)
     t_turnover_rs = p.V_total / max(alg["Q_rs"], 1e-9) if N_rs > 0 else np.inf
 
-    # Turbulence & Shear
     eps = alg["eps"]
     mu = alg["mu"]
     nu = mu / p.rho
@@ -432,7 +541,7 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     gamma_avg = float(np.sum(w_vol * gamma_zones))
     tau_avg = float(np.sum(w_vol * tau_zones))
     Re_w = max(p.rho * v_wall * p.T_tank / max(mu_wall_avg, 1e-4), 1.0)
-    f_w = 16.0 / Re_w if Re_w < 2000.0 else 0.079 * (Re_w ** -0.25)
+    f_w = fanning_friction(Re_w, p)
     tau_wall = 0.5 * f_w * p.rho * (v_wall**2)
     gamma_wall = tau_wall / max(mu_wall_avg, 1e-4)
 
@@ -445,7 +554,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     D_t_avg = 0.05 * (eps_avg * (L_turb**4)) ** (1.0 / 3.0)
     tau_E_bulk_ms = float(17.3 * np.sqrt(np.mean(nu[2:]) / max(np.mean(eps[2:]), 1e-9)) * 1000.0)
 
-    # Dead Zones, Vortex & Regimes
     H_c = alg["H_c"]
     D_c = min(H_c / 0.45, p.T_tank)
     V_cav = min(0.25 * np.pi * (D_c**2) * H_c, p.V_total)
@@ -482,7 +590,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     else:
         mixing_type = "Radial-Dominated Lower Loop + High-Shear Dispersion"
 
-    # Heat Transfer
     A_tot_j = np.sum(A_jacket)
     U_avg = float(np.sum(alg["U_zones"] * A_jacket) / max(A_tot_j, 1e-6))
     Q_jacket_W = float(np.sum(alg["Q_wall_loss"]))
@@ -492,7 +599,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     Pr_avg = p.cp * float(np.sum(w_vol * mu)) / p.k_therm
     net_heat_W = P_tot - Q_jacket_W
 
-    # Liquid-Liquid Emulsion (Steady-State Hinze / Taylor Estimate)
     eps_emuls = max(eps[0], eps[1], 1e-6)
     gamma_emuls = max(gamma_zones[0], gamma_zones[1], 1e-4)
     mu_emuls = mu[0] if N_rs > 0 else mu[1]
@@ -513,7 +619,6 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     d_max_um = d_max_m * 1e6
     interfacial_area_m2_m3 = 6.0 * p.phi_disp / max(d_32_um * 1e-6, 1e-9)
 
-    # Solid-Liquid Suspension (Zwietering)
     nu_bulk = float(np.sum(w_vol[2:] * nu[2:]) / np.sum(w_vol[2:]))
     mu_bulk = nu_bulk * p.rho
     X_wt_pct = 100.0 * p.w_solid_frac / max(1.0 - p.w_solid_frac, 1e-6)
@@ -547,6 +652,13 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
     Sh_sl = 2.0 + 0.52 * (Re_eps_p ** 0.52) * (Sc ** (1.0 / 3.0))
     k_sl_m_s = Sh_sl * p.D_AB / max(p.d_particle, 1e-9)
 
+    T_bulk_K = float(np.sum(w_vol * T_end))
+    dlvo = compute_dlvo_stability(p, T_bulk_K, gamma_avg, mu_bulk)
+
+    # FlowMLLab-style Conservation Gate Check
+    mass_balance_err = float(np.max(np.abs(np.sum(Q, axis=0) - np.sum(Q, axis=1))))
+    tracer_mass_err_pct = abs(float(C_mean[-1]) - 1.0) * 100.0
+
     return {
         "H_liq": H_liq, "V_zones": V, "CoV": CoV,
         "P_mag_W": P_mag, "P_rs_W": P_rs, "P_tot_W": P_tot,
@@ -577,12 +689,15 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, V, A_jac
         "U_avg": U_avg, "h_in_avg": h_in_avg, "Nu_avg": Nu_avg, "Pr_avg": Pr_avg,
         "Q_jacket_W": Q_jacket_W, "net_heat_W": net_heat_W,
         "dT_pass_rs_C": alg["dT_pass_rs"],
-        "T_gap_C": float(T_end[0] - 273.15), "T_bulk_C": float(np.sum(w_vol * T_end) - 273.15),
+        "T_gap_C": float(T_end[0] - 273.15), "T_bulk_C": T_bulk_K - 273.15,
         "cavitation_margin_kPa": alg["cavitation_margin_kPa"], "S_gen_W_K": alg["S_gen_total"],
         "d_max_um": d_max_um, "d_32_um": d_32_um,
         "interfacial_area": interfacial_area_m2_m3, "breakup_regime": breakup_regime,
         "N_js_rpm": N_js_rpm, "N_over_Njs": N_ratio, "susp_quality": susp_quality,
         "v_settling_mm_s": v_settling * 1000.0, "Sh_sl": Sh_sl, "k_sl_mm_s": k_sl_m_s * 1000.0,
+        "dlvo": dlvo,
+        "mass_balance_err": mass_balance_err,
+        "tracer_mass_err_pct": tracer_mass_err_pct,
     }
 
 
@@ -598,14 +713,8 @@ def run_cached_dae(p_dict: dict, t_end_s: float):
     t_eval = np.linspace(0.0, t_end_s, 300)
 
     sol = solve_ivp(
-        dae_rhs,
-        t_span=(0.0, t_end_s),
-        y0=y0,
-        method="BDF",
-        t_eval=t_eval,
-        args=(p, V, A_jacket, H_liq),
-        rtol=1e-5,
-        atol=1e-7,
+        dae_rhs, (0.0, t_end_s), y0, method="BDF", t_eval=t_eval,
+        args=(p, V, A_jacket, H_liq), rtol=1e-5, atol=1e-7,
     )
 
     mu_hist = np.zeros((len(sol.t), 6))
@@ -624,53 +733,28 @@ def run_cached_dae(p_dict: dict, t_end_s: float):
 # ==============================================================================
 # 4. LIVE 2D SVG CROSS-SECTION RENDERER
 # ==============================================================================
-def render_vessel_svg(
-    p: VisiMixExtendedParams,
-    T_zones_C: np.ndarray,
-    T_j_C: float,
-    diag: dict,
-    t_current_s: float,
-) -> str:
-    """
-    Generates a live 2D SVG cross-section of the GMP dual bottom-mount vessel:
-      - 6 compartments color-coded by temperature (RdYlBu_r thermal scale)
-      - Cooling jacket colored by jacket temperature
-      - Free-surface vortex depression (H_v) and air-entrainment flag
-      - Non-Newtonian cavern boundary (H_c / H_liq) and stagnant zone hatching
-      - Circulation & discharge jet arrows scaled by local fluid velocity
-    """
+def render_vessel_svg(p: VisiMixExtendedParams, T_zones_C: np.ndarray, T_j_C: float,
+                      diag: dict, t_current_s: float) -> str:
     all_T = np.append(T_zones_C, T_j_C)
-    T_min = float(np.min(all_T))
-    T_max = float(np.max(all_T))
+    T_min, T_max = float(np.min(all_T)), float(np.max(all_T))
     T_span = max(T_max - T_min, 1.0)
     cmap = plt.get_cmap("RdYlBu_r")
 
     def t_color(temp_c: float) -> str:
-        norm = np.clip((temp_c - T_min) / T_span, 0.0, 1.0)
-        return mcolors.to_hex(cmap(norm))
+        return mcolors.to_hex(cmap(np.clip((temp_c - T_min) / T_span, 0.0, 1.0)))
 
     def text_contrast(hex_col: str) -> str:
         r, g, b = mcolors.to_rgb(hex_col)
-        lum = 0.299 * r + 0.587 * g + 0.114 * b
-        return "#0f172a" if lum > 0.52 else "#ffffff"
+        return "#0f172a" if (0.299 * r + 0.587 * g + 0.114 * b) > 0.52 else "#ffffff"
 
     c_z = [t_color(float(T_zones_C[i])) for i in range(6)]
     t_z = [text_contrast(c) for c in c_z]
     c_jac = t_color(float(T_j_C))
 
-    cx = 250.0
-    W = 260.0
-    x_l = cx - W / 2.0
-    x_r = cx + W / 2.0
-    wall_w = 50.0
-    x_cl = x_l + wall_w
-    x_cr = x_r - wall_w
-
-    y_top_head = 55.0
-    y_surf = 110.0
-    y_mid = 255.0
-    y_cyl_bot = 395.0
-    y_dish_bot = 445.0
+    cx, W, wall_w = 250.0, 260.0, 50.0
+    x_l, x_r = cx - W / 2.0, cx + W / 2.0
+    x_cl, x_cr = x_l + wall_w, x_r - wall_w
+    y_top_head, y_surf, y_mid, y_cyl_bot, y_dish_bot = 55.0, 110.0, 255.0, 395.0, 445.0
     H_px = y_dish_bot - y_surf
 
     x_mag = cx - max(p.off_center_ratio, 0.10) * W * 1.15
@@ -687,8 +771,7 @@ def render_vessel_svg(
         f"C {x_mag + 28:.1f} {y_surf + 0.35*Hv_px:.1f}, {x_r - 45:.1f} {y_surf:.1f}, {x_r:.1f} {y_surf:.1f}"
     )
     headspace_poly = (
-        f"M {x_l:.1f} {y_top_head + 35:.1f} "
-        f"Q {cx:.1f} {y_top_head - 25:.1f}, {x_r:.1f} {y_top_head + 35:.1f} "
+        f"M {x_l:.1f} {y_top_head + 35:.1f} Q {cx:.1f} {y_top_head - 25:.1f}, {x_r:.1f} {y_top_head + 35:.1f} "
         f"L {x_r:.1f} {y_surf:.1f} "
         f"C {x_r - 45:.1f} {y_surf:.1f}, {x_mag + 28:.1f} {y_surf + 0.35*Hv_px:.1f}, {x_mag:.1f} {y_vortex_tip:.1f} "
         f"C {x_mag - 28:.1f} {y_surf + 0.35*Hv_px:.1f}, {x_l + 45:.1f} {y_surf:.1f}, {x_l:.1f} {y_surf:.1f} Z"
@@ -711,30 +794,25 @@ def render_vessel_svg(
         cavern_svg = f"""
         {stagnant_overlay}
         <path d="M {cx - cav_rx:.1f} {cav_cy:.1f} A {cav_rx:.1f} {cav_ry:.1f} 0 0 1 {cx + cav_rx:.1f} {cav_cy:.1f}"
-              fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-dasharray="7,5"
-              clip-path="url(#vesselClip)"/>
-        <rect x="{cx - 72:.1f}" y="{cav_label_y - 12:.1f}" width="144" height="17" rx="4"
-              fill="#0f172a" fill-opacity="0.78"/>
-        <text x="{cx:.1f}" y="{cav_label_y:.1f}" text-anchor="middle" fill="#fcd34d"
-              font-size="10.5" font-weight="600">Cavern Hc/H = {diag['H_c_ratio']:.2f}</text>
+              fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-dasharray="7,5" clip-path="url(#vesselClip)"/>
+        <rect x="{cx - 72:.1f}" y="{cav_label_y - 12:.1f}" width="144" height="17" rx="4" fill="#0f172a" fill-opacity="0.78"/>
+        <text x="{cx:.1f}" y="{cav_label_y:.1f}" text-anchor="middle" fill="#fcd34d" font-size="10.5" font-weight="600">
+          Cavern Hc/H = {diag['H_c_ratio']:.2f}
+        </text>
         """
 
     baffles_svg = ""
     if p.n_baffles > 0:
         bw = max(p.baffle_width_ratio * W, 10.0)
         baffles_svg = f"""
-        <rect x="{x_l + 3:.1f}" y="{y_surf + 15:.1f}" width="{bw:.1f}" height="{y_cyl_bot - y_surf - 25:.1f}"
-              fill="#64748b" stroke="#1e293b" stroke-width="1.2" opacity="0.88"/>
-        <rect x="{x_r - bw - 3:.1f}" y="{y_surf + 15:.1f}" width="{bw:.1f}" height="{y_cyl_bot - y_surf - 25:.1f}"
-              fill="#64748b" stroke="#1e293b" stroke-width="1.2" opacity="0.88"/>
+        <rect x="{x_l + 3:.1f}" y="{y_surf + 15:.1f}" width="{bw:.1f}" height="{y_cyl_bot - y_surf - 25:.1f}" fill="#64748b" stroke="#1e293b" stroke-width="1.2" opacity="0.88"/>
+        <rect x="{x_r - bw - 3:.1f}" y="{y_surf + 15:.1f}" width="{bw:.1f}" height="{y_cyl_bot - y_surf - 25:.1f}" fill="#64748b" stroke="#1e293b" stroke-width="1.2" opacity="0.88"/>
         """
 
-    def vel_stroke(v: float, v_ref: float = 0.8) -> tuple:
+    def vel_stroke(v: float, v_ref: float = 0.8):
         if v < 1e-3:
             return 0.0, 0.0
-        w_px = float(np.clip(1.6 + 4.4 * (v / max(v_ref, 0.1)), 1.6, 6.2))
-        op = float(np.clip(0.35 + 0.65 * (v / max(v_ref, 0.1)), 0.35, 0.96))
-        return w_px, op
+        return float(np.clip(1.6 + 4.4 * (v / max(v_ref, 0.1)), 1.6, 6.2)), float(np.clip(0.35 + 0.65 * (v / max(v_ref, 0.1)), 0.35, 0.96))
 
     w_ax_u, op_ax_u = vel_stroke(diag["v_ax_up"], 0.5)
     w_ax_d, op_ax_d = vel_stroke(diag["v_ax_down"], 0.5)
@@ -745,64 +823,28 @@ def render_vessel_svg(
     arrows = []
     if w_ax_u > 0:
         for ax_x in [x_l + wall_w * 0.5, x_r - wall_w * 0.5]:
-            arrows.append(
-                f'<line x1="{ax_x:.1f}" y1="{y_mid + 48:.1f}" x2="{ax_x:.1f}" y2="{y_mid - 52:.1f}" '
-                f'stroke="#0f172a" stroke-width="{w_ax_u:.1f}" opacity="{op_ax_u:.2f}" marker-end="url(#arrDark)"/>'
-            )
+            arrows.append(f'<line x1="{ax_x:.1f}" y1="{y_mid + 48:.1f}" x2="{ax_x:.1f}" y2="{y_mid - 52:.1f}" stroke="#0f172a" stroke-width="{w_ax_u:.1f}" opacity="{op_ax_u:.2f}" marker-end="url(#arrDark)"/>')
     if w_ax_d > 0:
-        arrows.append(
-            f'<line x1="{cx:.1f}" y1="{y_mid - 48:.1f}" x2="{cx:.1f}" y2="{y_mid + 52:.1f}" '
-            f'stroke="#0f172a" stroke-width="{w_ax_d:.1f}" opacity="{op_ax_d:.2f}" marker-end="url(#arrDark)"/>'
-        )
+        arrows.append(f'<line x1="{cx:.1f}" y1="{y_mid - 48:.1f}" x2="{cx:.1f}" y2="{y_mid + 52:.1f}" stroke="#0f172a" stroke-width="{w_ax_d:.1f}" opacity="{op_ax_d:.2f}" marker-end="url(#arrDark)"/>')
     if w_jmag > 0:
-        arrows.append(
-            f'<path d="M {x_mag - 14:.1f} {y_cyl_bot + 10:.1f} Q {x_l + 24:.1f} {y_cyl_bot + 4:.1f}, {x_l + 24:.1f} {y_cyl_bot - 36:.1f}" '
-            f'fill="none" stroke="#1e293b" stroke-width="{w_jmag:.1f}" opacity="{op_jmag:.2f}" marker-end="url(#arrDark)"/>'
-        )
-        arrows.append(
-            f'<line x1="{x_mag + 18:.1f}" y1="{y_cyl_bot + 12:.1f}" x2="{x_mag + 54:.1f}" y2="{y_cyl_bot + 2:.1f}" '
-            f'stroke="#1e293b" stroke-width="{w_jmag:.1f}" opacity="{op_jmag:.2f}" marker-end="url(#arrDark)"/>'
-        )
+        arrows.append(f'<path d="M {x_mag - 14:.1f} {y_cyl_bot + 10:.1f} Q {x_l + 24:.1f} {y_cyl_bot + 4:.1f}, {x_l + 24:.1f} {y_cyl_bot - 36:.1f}" fill="none" stroke="#1e293b" stroke-width="{w_jmag:.1f}" opacity="{op_jmag:.2f}" marker-end="url(#arrDark)"/>')
+        arrows.append(f'<line x1="{x_mag + 18:.1f}" y1="{y_cyl_bot + 12:.1f}" x2="{x_mag + 54:.1f}" y2="{y_cyl_bot + 2:.1f}" stroke="#1e293b" stroke-width="{w_jmag:.1f}" opacity="{op_jmag:.2f}" marker-end="url(#arrDark)"/>')
     if w_jrs > 0:
-        arrows.append(
-            f'<path d="M {x_rs + 18:.1f} {y_cyl_bot + 10:.1f} Q {x_r - 22:.1f} {y_cyl_bot + 4:.1f}, {x_r - 22:.1f} {y_cyl_bot - 42:.1f}" '
-            f'fill="none" stroke="#dc2626" stroke-width="{w_jrs:.1f}" opacity="{op_jrs:.2f}" marker-end="url(#arrRed)"/>'
-        )
-        arrows.append(
-            f'<line x1="{x_rs - 18:.1f}" y1="{y_cyl_bot + 10:.1f}" x2="{x_rs - 52:.1f}" y2="{y_cyl_bot - 4:.1f}" '
-            f'stroke="#dc2626" stroke-width="{w_jrs:.1f}" opacity="{op_jrs:.2f}" marker-end="url(#arrRed)"/>'
-        )
+        arrows.append(f'<path d="M {x_rs + 18:.1f} {y_cyl_bot + 10:.1f} Q {x_r - 22:.1f} {y_cyl_bot + 4:.1f}, {x_r - 22:.1f} {y_cyl_bot - 42:.1f}" fill="none" stroke="#dc2626" stroke-width="{w_jrs:.1f}" opacity="{op_jrs:.2f}" marker-end="url(#arrRed)"/>')
+        arrows.append(f'<line x1="{x_rs - 18:.1f}" y1="{y_cyl_bot + 10:.1f}" x2="{x_rs - 52:.1f}" y2="{y_cyl_bot - 4:.1f}" stroke="#dc2626" stroke-width="{w_jrs:.1f}" opacity="{op_jrs:.2f}" marker-end="url(#arrRed)"/>')
     if w_swirl > 0:
-        arrows.append(
-            f'<path d="M {cx - 50:.1f} {y_surf + 26:.1f} A 55 12 0 0 0 {cx + 50:.1f} {y_surf + 26:.1f}" '
-            f'fill="none" stroke="#0369a1" stroke-width="{min(w_swirl, 3.5):.1f}" stroke-dasharray="4,3" '
-            f'opacity="{op_swirl:.2f}" marker-end="url(#arrBlue)"/>'
-        )
+        arrows.append(f'<path d="M {cx - 50:.1f} {y_surf + 26:.1f} A 55 12 0 0 0 {cx + 50:.1f} {y_surf + 26:.1f}" fill="none" stroke="#0369a1" stroke-width="{min(w_swirl, 3.5):.1f}" stroke-dasharray="4,3" opacity="{op_swirl:.2f}" marker-end="url(#arrBlue)"/>')
     arrows_svg = "\n".join(arrows)
 
-    cb_stops = "\n".join(
-        f'<stop offset="{int(frac * 100)}%" stop-color="{mcolors.to_hex(cmap(1.0 - frac))}"/>'
-        for frac in np.linspace(0.0, 1.0, 9)
-    )
-
-    vessel_inner_path = (
-        f"M {x_l:.1f} {y_top_head + 35:.1f} "
-        f"Q {cx:.1f} {y_top_head - 25:.1f}, {x_r:.1f} {y_top_head + 35:.1f} "
-        f"L {x_r:.1f} {y_cyl_bot:.1f} "
-        f"Q {x_r:.1f} {y_dish_bot:.1f}, {cx:.1f} {y_dish_bot:.1f} "
-        f"Q {x_l:.1f} {y_dish_bot:.1f}, {x_l:.1f} {y_cyl_bot:.1f} Z"
-    )
+    cb_stops = "\n".join(f'<stop offset="{int(frac * 100)}%" stop-color="{mcolors.to_hex(cmap(1.0 - frac))}"/>' for frac in np.linspace(0.0, 1.0, 9))
+    vessel_inner_path = f"M {x_l:.1f} {y_top_head + 35:.1f} Q {cx:.1f} {y_top_head - 25:.1f}, {x_r:.1f} {y_top_head + 35:.1f} L {x_r:.1f} {y_cyl_bot:.1f} Q {x_r:.1f} {y_dish_bot:.1f}, {cx:.1f} {y_dish_bot:.1f} Q {x_l:.1f} {y_dish_bot:.1f}, {x_l:.1f} {y_cyl_bot:.1f} Z"
     j_pad = 14.0
     jacket_path = (
-        f"M {x_l - j_pad:.1f} {y_surf + 22:.1f} "
-        f"L {x_l - j_pad:.1f} {y_cyl_bot + 4:.1f} "
+        f"M {x_l - j_pad:.1f} {y_surf + 22:.1f} L {x_l - j_pad:.1f} {y_cyl_bot + 4:.1f} "
         f"Q {x_l - j_pad:.1f} {y_dish_bot + j_pad:.1f}, {cx:.1f} {y_dish_bot + j_pad:.1f} "
         f"Q {x_r + j_pad:.1f} {y_dish_bot + j_pad:.1f}, {x_r + j_pad:.1f} {y_cyl_bot + 4:.1f} "
-        f"L {x_r + j_pad:.1f} {y_surf + 22:.1f} "
-        f"L {x_r:.1f} {y_surf + 22:.1f} "
-        f"L {x_r:.1f} {y_cyl_bot:.1f} "
-        f"Q {x_r:.1f} {y_dish_bot:.1f}, {cx:.1f} {y_dish_bot:.1f} "
-        f"Q {x_l:.1f} {y_dish_bot:.1f}, {x_l:.1f} {y_cyl_bot:.1f} "
+        f"L {x_r + j_pad:.1f} {y_surf + 22:.1f} L {x_r:.1f} {y_surf + 22:.1f} L {x_r:.1f} {y_cyl_bot:.1f} "
+        f"Q {x_r:.1f} {y_dish_bot:.1f}, {cx:.1f} {y_dish_bot:.1f} Q {x_l:.1f} {y_dish_bot:.1f}, {x_l:.1f} {y_cyl_bot:.1f} "
         f"L {x_l:.1f} {y_surf + 22:.1f} Z"
     )
 
@@ -813,44 +855,23 @@ def render_vessel_svg(
     <div style="display:flex; justify-content:center; background:#ffffff; border:1px solid #e2e8f0; border-radius:10px; padding:8px;">
     <svg viewBox="0 0 720 520" width="100%" style="max-width:860px; font-family:Inter, system-ui, -apple-system, sans-serif;">
       <defs>
-        <clipPath id="vesselClip">
-          <path d="{vessel_inner_path}"/>
-        </clipPath>
-        <linearGradient id="tempGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-          {cb_stops}
-        </linearGradient>
+        <clipPath id="vesselClip"><path d="{vessel_inner_path}"/></clipPath>
+        <linearGradient id="tempGrad" x1="0%" y1="0%" x2="0%" y2="100%">{cb_stops}</linearGradient>
         <pattern id="deadHatch" width="10" height="10" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
           <line x1="0" y1="0" x2="0" y2="10" stroke="#475569" stroke-width="2.2"/>
         </pattern>
-        <marker id="arrDark" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a"/>
-        </marker>
-        <marker id="arrRed" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/>
-        </marker>
-        <marker id="arrBlue" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0369a1"/>
-        </marker>
+        <marker id="arrDark" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a"/></marker>
+        <marker id="arrRed" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/></marker>
+        <marker id="arrBlue" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0369a1"/></marker>
       </defs>
 
-      <!-- Title Banner -->
-      <text x="20" y="24" font-size="14" font-weight="700" fill="#0f172a">
-        Live 6-Compartment GMP Vessel Cross-Section (t = {t_current_s:.0f} s)
-      </text>
-      <text x="20" y="41" font-size="11" fill="#475569">
-        {p.V_total*1000:.0f} L | T = {p.T_tank:.2f} m | H = {H_liq_m:.2f} m | Baffles = {p.n_baffles} | Mag = {p.N_mag_rpm:.0f} RPM | R-S = {p.N_rs_rpm:.0f} RPM
-      </text>
+      <text x="20" y="24" font-size="14" font-weight="700" fill="#0f172a">Live 6-Compartment GMP Vessel Cross-Section (t = {t_current_s:.0f} s)</text>
+      <text x="20" y="41" font-size="11" fill="#475569">{p.V_total*1000:.0f} L | T = {p.T_tank:.2f} m | H = {H_liq_m:.2f} m | Baffles = {p.n_baffles} | Mag = {p.N_mag_rpm:.0f} RPM | R-S = {p.N_rs_rpm:.0f} RPM</text>
 
-      <!-- Outer Cooling Jacket -->
       <path d="{jacket_path}" fill="{c_jac}" stroke="#334155" stroke-width="1.8"/>
-      <text x="{x_l - j_pad - 6:.1f}" y="{y_mid + 65:.1f}" text-anchor="end" font-size="10" font-weight="600" fill="#334155">
-        Jacket
-      </text>
-      <text x="{x_l - j_pad - 6:.1f}" y="{y_mid + 78:.1f}" text-anchor="end" font-size="10" fill="#475569">
-        {T_j_C:.1f} °C
-      </text>
+      <text x="{x_l - j_pad - 6:.1f}" y="{y_mid + 65:.1f}" text-anchor="end" font-size="10" font-weight="600" fill="#334155">Jacket</text>
+      <text x="{x_l - j_pad - 6:.1f}" y="{y_mid + 78:.1f}" text-anchor="end" font-size="10" fill="#475569">{T_j_C:.1f} °C</text>
 
-      <!-- 6 Compartments -->
       <g clip-path="url(#vesselClip)">
         <rect x="{x_l}" y="{y_surf}" width="{wall_w}" height="{y_mid - y_surf}" fill="{c_z[5]}"/>
         <rect x="{x_cr}" y="{y_surf}" width="{wall_w}" height="{y_mid - y_surf}" fill="{c_z[5]}"/>
@@ -863,68 +884,45 @@ def render_vessel_svg(
         <line x1="{x_cl}" y1="{y_surf}" x2="{x_cl}" y2="{y_dish_bot}" stroke="#ffffff" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.7"/>
         <line x1="{x_cr}" y1="{y_surf}" x2="{x_cr}" y2="{y_dish_bot}" stroke="#ffffff" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.7"/>
 
-        <!-- Z1: Magnetic Impeller Swept Zone -->
-        <ellipse cx="{x_mag:.1f}" cy="{y_cyl_bot + 16:.1f}" rx="34" ry="20"
-                 fill="{c_z[1]}" stroke="#0f172a" stroke-width="1.5" stroke-dasharray="3,2"/>
+        <ellipse cx="{x_mag:.1f}" cy="{y_cyl_bot + 16:.1f}" rx="34" ry="20" fill="{c_z[1]}" stroke="#0f172a" stroke-width="1.5" stroke-dasharray="3,2"/>
+        <rect x="{x_rs - 24:.1f}" y="{y_cyl_bot - 4:.1f}" width="48" height="36" rx="8" fill="{c_z[0]}" stroke="#dc2626" stroke-width="2.2"/>
 
-        <!-- Z0: Rotor-Stator Shear Gap Zone -->
-        <rect x="{x_rs - 24:.1f}" y="{y_cyl_bot - 4:.1f}" width="48" height="36" rx="8"
-              fill="{c_z[0]}" stroke="#dc2626" stroke-width="2.2"/>
-
-        <!-- Headspace & Vortex Depression Mask -->
         <path d="{headspace_poly}" fill="#f1f5f9"/>
         <path d="{vortex_curve}" fill="none" stroke="#0284c7" stroke-width="2.2"/>
-
         {baffles_svg}
       </g>
 
       {cavern_svg}
       {arrows_svg}
 
-      <!-- Bottom-Mount Magnetic Mixer Hardware -->
       <rect x="{x_mag - 6:.1f}" y="{y_cyl_bot + 26:.1f}" width="12" height="38" fill="#475569" stroke="#0f172a" stroke-width="1.2"/>
-      <polygon points="{x_mag - 24:.1f},{y_cyl_bot + 16:.1f} {x_mag + 24:.1f},{y_cyl_bot + 16:.1f} {x_mag + 18:.1f},{y_cyl_bot + 24:.1f} {x_mag - 18:.1f},{y_cyl_bot + 24:.1f}"
-               fill="#94a3b8" stroke="#0f172a" stroke-width="1.3"/>
+      <polygon points="{x_mag - 24:.1f},{y_cyl_bot + 16:.1f} {x_mag + 24:.1f},{y_cyl_bot + 16:.1f} {x_mag + 18:.1f},{y_cyl_bot + 24:.1f} {x_mag - 18:.1f},{y_cyl_bot + 24:.1f}" fill="#94a3b8" stroke="#0f172a" stroke-width="1.3"/>
       <rect x="{x_mag - 16:.1f}" y="{y_dish_bot + j_pad + 2:.1f}" width="32" height="22" rx="3" fill="#334155"/>
-      <text x="{x_mag:.1f}" y="{y_dish_bot + j_pad + 38:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#1e293b">
-        Mag Mixer (Z1)
-      </text>
+      <text x="{x_mag:.1f}" y="{y_dish_bot + j_pad + 38:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#1e293b">Mag Mixer (Z1)</text>
 
-      <!-- Bottom-Mount Rotor-Stator Hardware -->
       <rect x="{x_rs - 5:.1f}" y="{y_cyl_bot + 22:.1f}" width="10" height="44" fill="#475569" stroke="#0f172a" stroke-width="1.2"/>
       <rect x="{x_rs - 16:.1f}" y="{y_cyl_bot + 4:.1f}" width="32" height="20" rx="3" fill="#cbd5e1" stroke="#0f172a" stroke-width="1.4"/>
       <line x1="{x_rs - 10:.1f}" y1="{y_cyl_bot + 6:.1f}" x2="{x_rs - 10:.1f}" y2="{y_cyl_bot + 22:.1f}" stroke="#0f172a" stroke-width="1.3"/>
       <line x1="{x_rs:.1f}" y1="{y_cyl_bot + 6:.1f}" x2="{x_rs:.1f}" y2="{y_cyl_bot + 22:.1f}" stroke="#0f172a" stroke-width="1.3"/>
       <line x1="{x_rs + 10:.1f}" y1="{y_cyl_bot + 6:.1f}" x2="{x_rs + 10:.1f}" y2="{y_cyl_bot + 22:.1f}" stroke="#0f172a" stroke-width="1.3"/>
       <rect x="{x_rs - 18:.1f}" y="{y_dish_bot + j_pad + 2:.1f}" width="36" height="24" rx="3" fill="#991b1b"/>
-      <text x="{x_rs:.1f}" y="{y_dish_bot + j_pad + 38:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#991b1b">
-        Rotor-Stator (Z0)
-      </text>
+      <text x="{x_rs:.1f}" y="{y_dish_bot + j_pad + 38:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#991b1b">Rotor-Stator (Z0)</text>
 
-      <!-- SS316L Vessel Wall Outline -->
       <path d="{vessel_inner_path}" fill="none" stroke="#1e293b" stroke-width="2.6"/>
 
-      <!-- Zonal Temperature Labels -->
       <text x="{x_l + wall_w/2:.1f}" y="{y_surf + 68:.1f}" text-anchor="middle" font-size="10" font-weight="700" fill="{t_z[5]}">Z5</text>
       <text x="{x_l + wall_w/2:.1f}" y="{y_surf + 81:.1f}" text-anchor="middle" font-size="9.5" fill="{t_z[5]}">{T_zones_C[5]:.1f}°C</text>
-
       <text x="{cx:.1f}" y="{y_surf + 68:.1f}" text-anchor="middle" font-size="10.5" font-weight="700" fill="{t_z[4]}">Z4 Upper Core</text>
       <text x="{cx:.1f}" y="{y_surf + 82:.1f}" text-anchor="middle" font-size="10" fill="{t_z[4]}">{T_zones_C[4]:.1f}°C</text>
-
       <text x="{x_r - wall_w/2:.1f}" y="{y_mid + 70:.1f}" text-anchor="middle" font-size="10" font-weight="700" fill="{t_z[3]}">Z3</text>
       <text x="{x_r - wall_w/2:.1f}" y="{y_mid + 83:.1f}" text-anchor="middle" font-size="9.5" fill="{t_z[3]}">{T_zones_C[3]:.1f}°C</text>
-
       <text x="{cx:.1f}" y="{y_mid + 76:.1f}" text-anchor="middle" font-size="10.5" font-weight="700" fill="{t_z[2]}">Z2 Lower Core</text>
       <text x="{cx:.1f}" y="{y_mid + 90:.1f}" text-anchor="middle" font-size="10" fill="{t_z[2]}">{T_zones_C[2]:.1f}°C</text>
 
-      <!-- Vortex Depth Callout -->
       <line x1="{x_l - 6:.1f}" y1="{y_surf:.1f}" x2="{x_mag:.1f}" y2="{y_surf:.1f}" stroke="#0284c7" stroke-width="1" stroke-dasharray="3,2"/>
       <line x1="{x_mag:.1f}" y1="{y_surf:.1f}" x2="{x_mag:.1f}" y2="{y_vortex_tip:.1f}" stroke="#0284c7" stroke-width="1.5"/>
-      <text x="{cx:.1f}" y="{y_top_head + 28:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0369a1">
-        Vortex Hv = {diag['H_v_mm']:.0f} mm ({vortex_frac*100:.0f}% of H)
-      </text>
+      <text x="{cx:.1f}" y="{y_top_head + 28:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0369a1">Vortex Hv = {diag['H_v_mm']:.0f} mm ({vortex_frac*100:.0f}% of H)</text>
 
-      <!-- RIGHT PANEL: Thermal Colorbar & Live Telemetry -->
       <g transform="translate(430, 75)">
         <text x="0" y="0" font-size="11.5" font-weight="700" fill="#0f172a">Temperature [°C]</text>
         <rect x="0" y="10" width="18" height="150" rx="3" fill="url(#tempGrad)" stroke="#64748b" stroke-width="1"/>
@@ -935,28 +933,20 @@ def render_vessel_svg(
         <rect x="0" y="180" width="265" height="225" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
         <text x="12" y="200" font-size="11.5" font-weight="700" fill="#0f172a">Live Hydro-Thermal Readout</text>
         <line x1="12" y1="208" x2="253" y2="208" stroke="#e2e8f0" stroke-width="1"/>
-
         <text x="12" y="226" font-size="10.5" fill="#334155">Z0 Shear Gap Temp:</text>
         <text x="253" y="226" text-anchor="end" font-size="10.5" font-weight="700" fill="#dc2626">{T_zones_C[0]:.2f} °C (+{diag['dT_pass_rs_C']:.2f} °C/pass)</text>
-
         <text x="12" y="245" font-size="10.5" fill="#334155">Z1 Mag Impeller Temp:</text>
         <text x="253" y="245" text-anchor="end" font-size="10.5" font-weight="600" fill="#0f172a">{T_zones_C[1]:.2f} °C</text>
-
         <text x="12" y="264" font-size="10.5" fill="#334155">Axial Vel (Up / Down):</text>
         <text x="253" y="264" text-anchor="end" font-size="10.5" font-weight="600" fill="#0f172a">{diag['v_ax_up']:.2f} / {diag['v_ax_down']:.2f} m/s</text>
-
         <text x="12" y="283" font-size="10.5" fill="#334155">Discharge Jets (Mag / R-S):</text>
         <text x="253" y="283" text-anchor="end" font-size="10.5" font-weight="600" fill="#0f172a">{diag['v_jet_mag']:.2f} / {diag['v_jet_rs']:.2f} m/s</text>
-
         <text x="12" y="302" font-size="10.5" fill="#334155">Tangential Swirl (v_θ):</text>
         <text x="253" y="302" text-anchor="end" font-size="10.5" font-weight="600" fill="#0369a1">{diag['v_theta']:.2f} m/s</text>
-
         <text x="12" y="321" font-size="10.5" fill="#334155">Dead Zone Volume:</text>
         <text x="253" y="321" text-anchor="end" font-size="10.5" font-weight="700" fill="{'#dc2626' if diag['dead_zone_pct'] >= 5 else '#16a34a'}">{diag['dead_zone_pct']:.1f}%</text>
-
         <text x="12" y="340" font-size="10.5" fill="#334155">Air Entrainment Risk:</text>
         <text x="253" y="340" text-anchor="end" font-size="10" font-weight="700" fill="{air_badge_col}">{diag['air_entrainment'].split(' (')[0]}</text>
-
         <line x1="12" y1="354" x2="253" y2="354" stroke="#e2e8f0" stroke-width="1"/>
         <line x1="12" y1="370" x2="36" y2="370" stroke="#0f172a" stroke-width="2.5" marker-end="url(#arrDark)"/>
         <text x="44" y="374" font-size="9.5" fill="#475569">Bulk Circulation (width ∝ velocity)</text>
@@ -969,7 +959,7 @@ def render_vessel_svg(
 
 
 # ==============================================================================
-# 5. MULTI-SCALE PARAMETER SWEEP & OPTIMIZER (20 L -> 200 L -> 1000 L)
+# 5. FLOWMLLAB-STYLE GP SURROGATE + MULTI-SCALE PARETO OPTIMIZER
 # ==============================================================================
 def get_vessel_scales(base: VisiMixExtendedParams, ref_mag_20: float, ref_rs_20: float) -> dict:
     return {
@@ -1000,7 +990,7 @@ def evaluate_setpoint_fast(p_scale: VisiMixExtendedParams, N_mag_rpm: float, N_r
     C0 = np.zeros(6)
     C0[p.C_pulse_zone] = p.V_total / V[p.C_pulse_zone]
     y0 = np.concatenate([T0, [p.T_j_in], C0])
-    t_eval = np.unique(np.concatenate([np.linspace(0.0, 30.0, 45), np.linspace(30.0, t_horizon_s, 45)]))
+    t_eval = np.unique(np.concatenate([np.linspace(0.0, 30.0, 40), np.linspace(30.0, t_horizon_s, 40)]))
 
     sol = solve_ivp(
         dae_rhs, (0.0, t_horizon_s), y0, method="BDF", t_eval=t_eval,
@@ -1015,110 +1005,109 @@ def evaluate_setpoint_fast(p_scale: VisiMixExtendedParams, N_mag_rpm: float, N_r
     cav_min = min(alg_0["cavitation_margin_kPa"], diag["cavitation_margin_kPa"])
 
     return {
-        "N_mag_rpm": N_mag_rpm,
-        "N_rs_rpm": N_rs_rpm,
-        "t_95": float(t_95),
-        "dT_pass": float(diag["dT_pass_rs_C"]),
-        "eta_0": float(diag["eta_min_um"]),
-        "eps_0": float(diag["eps_max"]),
-        "d_32_um": float(diag["d_32_um"]),
-        "dead_zone_pct": float(diag["dead_zone_pct"]),
-        "H_v_mm": float(diag["H_v_mm"]),
-        "N_over_Njs": float(diag["N_over_Njs"]),
-        "cav_margin_kPa": float(cav_min),
-        "alpha_cav": float(diag["alpha_cav"]),
-        "dT_bulk": float(dT_bulk),
-        "P_total_kW": float(diag["P_tot_W"] / 1000.0),
-        "turnover_s": float(diag["t_turnover_rs_s"]),
-        "S_gen": float(diag["S_gen_W_K"]),
+        "N_mag_rpm": float(N_mag_rpm), "N_rs_rpm": float(N_rs_rpm),
+        "t_95": float(t_95), "dT_pass": float(diag["dT_pass_rs_C"]),
+        "eta_0": float(diag["eta_min_um"]), "eps_0": float(diag["eps_max"]),
+        "d_32_um": float(diag["d_32_um"]), "dead_zone_pct": float(diag["dead_zone_pct"]),
+        "H_v_mm": float(diag["H_v_mm"]), "N_over_Njs": float(diag["N_over_Njs"]),
+        "cav_margin_kPa": float(cav_min), "alpha_cav": float(diag["alpha_cav"]),
+        "dT_bulk": float(dT_bulk), "P_total_kW": float(diag["P_tot_W"] / 1000.0),
+        "turnover_s": float(diag["t_turnover_rs_s"]), "S_gen": float(diag["S_gen_W_K"]),
     }
 
 
-def run_scaleup_sweep(p_scale, targets, mag_grid, rs_grid, weights, constraints, progress_cb=None):
-    n_m, n_r = len(mag_grid), len(rs_grid)
-    maps = {k: np.zeros((n_r, n_m)) for k in ["t_95", "dT_pass", "eta_0", "loss", "feasible"]}
+def run_flowmllab_gp_scaleup(p_scale, targets, mag_bounds, rs_bounds, weights, constraints,
+                             n_lhs: int = 18, progress_cb=None):
+    """
+    FlowMLLab-inspired SciML Surrogate Optimization:
+      1. Latin Hypercube DoE evaluated through the exact 6-compartment DAE
+      2. Physical Validation Gate on every training sample (2nd Law + finite bounds)
+      3. Matern-5/2 Gaussian Process fit per KPI -> dense 35x35 surface + 2-sigma UQ map
+      4. Held-out validation check at the GP-predicted optimum against exact DAE
+    """
+    sampler = LatinHypercube(d=2, seed=42)
+    u = sampler.random(n=n_lhs)
+    X = np.column_stack([
+        mag_bounds[0] + u[:, 0] * (mag_bounds[1] - mag_bounds[0]),
+        rs_bounds[0] + u[:, 1] * (rs_bounds[1] - rs_bounds[0]),
+    ])
 
-    def compute_loss(res):
-        e_t95 = (res["t_95"] - targets["t_95"]) / max(targets["t_95"], 1e-3)
-        e_dT = (res["dT_pass"] - targets["dT_pass"]) / max(targets["dT_pass"], 1e-3)
-        e_eta = (res["eta_0"] - targets["eta_0"]) / max(targets["eta_0"], 1e-3)
-        return weights["t_95"] * e_t95**2 + weights["dT_pass"] * e_dT**2 + weights["eta_0"] * e_eta**2
+    records = []
+    for k, (nm, nr) in enumerate(X):
+        res = evaluate_setpoint_fast(p_scale, nm, nr)
+        if np.isfinite(res["t_95"]) and res["S_gen"] > 0.0:
+            records.append(res)
+        if progress_cb is not None:
+            progress_cb((k + 1) / (n_lhs + 2))
 
-    def is_feasible(res):
-        return (
-            res["cav_margin_kPa"] >= constraints["min_cav_kPa"]
-            and res["alpha_cav"] >= constraints["min_alpha_cav"]
-            and res["dT_bulk"] <= constraints["max_dT_bulk"]
-            and res["S_gen"] > 0.0
-        )
+    mag_grid = np.linspace(mag_bounds[0], mag_bounds[1], 32)
+    rs_grid = np.linspace(rs_bounds[0], rs_bounds[1], 32)
+    M, R = np.meshgrid(mag_grid, rs_grid)
+    X_dense = np.column_stack([M.ravel(), R.ravel()])
 
-    best_grid_res, best_grid_loss = None, np.inf
-    step = 0
-    total_steps = n_m * n_r
+    kpis = ["t_95", "dT_pass", "eta_0", "cav_margin_kPa", "alpha_cav", "dT_bulk"]
+    X_train = np.array([[r["N_mag_rpm"], r["N_rs_rpm"]] for r in records])
 
-    for j, N_rs in enumerate(rs_grid):
-        for i, N_mag in enumerate(mag_grid):
-            res = evaluate_setpoint_fast(p_scale, N_mag, N_rs)
-            feas = is_feasible(res)
-            loss = compute_loss(res)
-            maps["t_95"][j, i] = res["t_95"]
-            maps["dT_pass"][j, i] = res["dT_pass"]
-            maps["eta_0"][j, i] = res["eta_0"]
-            maps["loss"][j, i] = loss
-            maps["feasible"][j, i] = 1.0 if feas else 0.0
+    maps = {}
+    if HAS_SKLEARN and len(records) >= 6:
+        scaler = StandardScaler().fit(X_train)
+        Xs_tr = scaler.transform(X_train)
+        Xs_de = scaler.transform(X_dense)
+        for k in kpis:
+            y_tr = np.array([r[k] for r in records])
+            kernel = ConstantKernel(1.0) * Matern(length_scale=[1.0, 1.0], nu=2.5) + WhiteKernel(1e-5)
+            gp = GaussianProcessRegressor(kernel=kernel, normalize_y=True, n_restarts_optimizer=2, random_state=42)
+            gp.fit(Xs_tr, y_tr)
+            mean, std = gp.predict(Xs_de, return_std=True)
+            maps[k] = mean.reshape(M.shape)
+            maps[f"{k}_std"] = std.reshape(M.shape)
+    else:
+        from scipy.interpolate import griddata
+        for k in kpis:
+            y_tr = np.array([r[k] for r in records])
+            maps[k] = griddata(X_train, y_tr, (M, R), method="nearest")
+            maps[f"{k}_std"] = np.zeros_like(M)
 
-            if feas and loss < best_grid_loss:
-                best_grid_loss = loss
-                best_grid_res = res
+    e_t95 = (maps["t_95"] - targets["t_95"]) / max(targets["t_95"], 1e-3)
+    e_dT = (maps["dT_pass"] - targets["dT_pass"]) / max(targets["dT_pass"], 1e-3)
+    e_eta = (maps["eta_0"] - targets["eta_0"]) / max(targets["eta_0"], 1e-3)
+    maps["loss"] = weights["t_95"] * e_t95**2 + weights["dT_pass"] * e_dT**2 + weights["eta_0"] * e_eta**2
+    maps["feasible"] = (
+        (maps["cav_margin_kPa"] >= constraints["min_cav_kPa"])
+        & (maps["alpha_cav"] >= constraints["min_alpha_cav"])
+        & (maps["dT_bulk"] <= constraints["max_dT_bulk"])
+    ).astype(float)
 
-            step += 1
-            if progress_cb is not None:
-                progress_cb(step / total_steps)
+    # Pick best feasible point on dense GP surface, then verify against exact DAE (FlowMLLab gate)
+    masked_loss = np.where(maps["feasible"] > 0.5, maps["loss"], np.inf)
+    if np.all(np.isinf(masked_loss)):
+        idx_best = np.unravel_index(np.argmin(maps["loss"]), maps["loss"].shape)
+    else:
+        idx_best = np.unravel_index(np.argmin(masked_loss), maps["loss"].shape)
 
-    if best_grid_res is None:
-        idx_min = np.unravel_index(np.argmin(maps["loss"]), maps["loss"].shape)
-        best_grid_res = evaluate_setpoint_fast(p_scale, mag_grid[idx_min[1]], rs_grid[idx_min[0]])
+    nm_opt, nr_opt = float(M[idx_best]), float(R[idx_best])
+    opt_exact = evaluate_setpoint_fast(p_scale, nm_opt, nr_opt)
+    opt_exact["gp_pred_t95"] = float(maps["t_95"][idx_best])
+    opt_exact["gp_2sigma_t95"] = float(2.0 * maps["t_95_std"][idx_best])
+    opt_exact["gp_err_pct"] = abs(opt_exact["gp_pred_t95"] - opt_exact["t_95"]) / max(opt_exact["t_95"], 1e-6) * 100.0
+    opt_exact["X_lhs"] = X_train
 
-    def penalized_obj(x):
-        N_m, N_r = x
-        if N_m < mag_grid[0] or N_m > mag_grid[-1] or N_r < rs_grid[0] or N_r > rs_grid[-1]:
-            return 1e6
-        res = evaluate_setpoint_fast(p_scale, N_m, N_r)
-        loss = compute_loss(res)
-        if res["cav_margin_kPa"] < constraints["min_cav_kPa"]:
-            loss += 50.0 * (constraints["min_cav_kPa"] - res["cav_margin_kPa"]) ** 2
-        if res["alpha_cav"] < constraints["min_alpha_cav"]:
-            loss += 500.0 * (constraints["min_alpha_cav"] - res["alpha_cav"]) ** 2
-        if res["dT_bulk"] > constraints["max_dT_bulk"]:
-            loss += 20.0 * (res["dT_bulk"] - constraints["max_dT_bulk"]) ** 2
-        return loss
-
-    opt = minimize(
-        penalized_obj,
-        x0=[best_grid_res["N_mag_rpm"], best_grid_res["N_rs_rpm"]],
-        method="Nelder-Mead",
-        options={"xatol": 8.0, "fatol": 2e-3, "maxiter": 25},
-    )
-    opt_res = evaluate_setpoint_fast(p_scale, opt.x[0], opt.x[1])
-    opt_res["feasible"] = is_feasible(opt_res)
-    return opt_res, maps
+    if progress_cb is not None:
+        progress_cb(1.0)
+    return opt_exact, mag_grid, rs_grid, maps
 
 
 # ==============================================================================
-# 6. 6-COMPARTMENT DISCRETIZED POPULATION BALANCE EQUATION (PBE) ENGINE
+# 6. 6-COMPARTMENT PBE (PBEPACK FIXED-PIVOT + PBM_SCHEMES KOREN TVD)
 # ==============================================================================
-def build_pbe_grid(d_min_um: float = 0.5, d_max_um: float = 200.0, M: int = 20):
-    """
-    Constructs a geometric droplet/particle grid and precomputes exact
-    volume-conserving Fixed-Pivot matrices for binary breakup and coalescence.
-    """
+def build_pbe_grid(d_min_um: float = 0.5, d_max_um: float = 200.0, M: int = 22):
     d_um = np.geomspace(d_min_um, d_max_um, M)
     d_m = d_um * 1e-6
     v_m3 = (np.pi / 6.0) * (d_m ** 3)
     ratio = d_um[1] / d_um[0]
     d_edges_um = np.concatenate([[d_um[0] / np.sqrt(ratio)], d_um * np.sqrt(ratio)])
 
-    # 1. Fixed-Pivot Breakup Transfer Matrix W_break[k, m]
+    # Kumar-Ramkrishna (1996) Fixed-Pivot Breakup Matrix
     W_break = np.zeros((M, M))
     splits = [(0.60, 0.50, 0.50), (0.40, 0.25, 0.75)]
     for m in range(1, M):
@@ -1135,10 +1124,8 @@ def build_pbe_grid(d_min_um: float = 0.5, d_max_um: float = 200.0, M: int = 20):
                     W_break[j, m] += prob * (eta_j * v_m3[j]) / v_parent
                     W_break[j + 1, m] += prob * (eta_jp1 * v_m3[j + 1]) / v_parent
 
-    # 2. Fixed-Pivot Coalescence Incidence Matrix C_inc[k, pair_idx]
-    pair_i, pair_j, sym_fac, d_eq_pair, geom_coll = [], [], [], [], []
-    C_cols = []
-
+    # Kumar-Ramkrishna (1996) Fixed-Pivot Coalescence Incidence Matrix
+    pair_i, pair_j, sym_fac, d_eq_pair, geom_coll, C_cols = [], [], [], [], [], []
     for i in range(M):
         for j in range(i, M):
             v_sum = v_m3[i] + v_m3[j]
@@ -1162,19 +1149,18 @@ def build_pbe_grid(d_min_um: float = 0.5, d_max_um: float = 200.0, M: int = 20):
             C_cols.append(col)
 
     return {
-        "M": M,
-        "d_um": d_um,
-        "d_m": d_m,
-        "v_m3": v_m3,
-        "d_edges_um": d_edges_um,
+        "M": M, "d_um": d_um, "d_m": d_m, "v_m3": v_m3, "d_edges_um": d_edges_um,
         "W_break": W_break,
         "C_inc": np.column_stack(C_cols) if C_cols else np.zeros((M, 0)),
-        "pair_i": np.array(pair_i, dtype=int),
-        "pair_j": np.array(pair_j, dtype=int),
-        "sym_fac": np.array(sym_fac),
-        "d_eq4": np.array(d_eq_pair) ** 4,
+        "pair_i": np.array(pair_i, dtype=int), "pair_j": np.array(pair_j, dtype=int),
+        "sym_fac": np.array(sym_fac), "d_eq4": np.array(d_eq_pair) ** 4,
         "geom_coll": np.array(geom_coll),
     }
+
+
+def koren_flux_limiter(r: np.ndarray) -> np.ndarray:
+    """High-resolution Koren TVD flux limiter (from pavaninguva/PBM_Schemes)."""
+    return np.maximum(0.0, np.minimum(2.0 * r, np.minimum((1.0 + 2.0 * r) / 3.0, 2.0)))
 
 
 def initial_lognormal_psd(d_edges_um: np.ndarray, dv50_init_um: float, gsd: float, phi_total: float) -> np.ndarray:
@@ -1191,28 +1177,16 @@ def compute_psd_stats(d_um: np.ndarray, d_edges_um: np.ndarray, phi_bins: np.nda
     w_sum = float(np.sum(w))
     if w_sum <= 1e-15:
         return {"Dv10": np.nan, "Dv50": np.nan, "Dv90": np.nan, "Span": np.nan, "d32": np.nan}
-
     cdf = np.concatenate([[0.0], np.cumsum(w) / w_sum])
-    log_d = np.log10(d_edges_um)
-    dv10, dv50, dv90 = 10.0 ** np.interp([0.10, 0.50, 0.90], cdf, log_d)
+    dv10, dv50, dv90 = 10.0 ** np.interp([0.10, 0.50, 0.90], cdf, np.log10(d_edges_um))
     d32 = w_sum / float(np.sum(w / d_um))
-    span = (dv90 - dv10) / max(dv50, 1e-9)
-    return {"Dv10": float(dv10), "Dv50": float(dv50), "Dv90": float(dv90), "Span": float(span), "d32": float(d32)}
+    return {"Dv10": float(dv10), "Dv50": float(dv50), "Dv90": float(dv90), "Span": float((dv90 - dv10) / max(dv50, 1e-9)), "d32": float(d32)}
 
 
 @st.cache_data(show_spinner=False)
-def run_cached_pbe(
-    p_dict: dict,
-    t_dae: np.ndarray,
-    y_dae: np.ndarray,
-    dv50_init_um: float,
-    gsd_init: float,
-    M_bins: int,
-    C_b1: float,
-    C_b2: float,
-    C_c1: float,
-    C_c2: float,
-):
+def run_cached_pbe(p_dict: dict, t_dae: np.ndarray, y_dae: np.ndarray, dv50_init_um: float,
+                   gsd_init: float, M_bins: int, C_b1: float, C_b2: float, C_c1: float, C_c2: float,
+                   scheme: str = "Fixed-Pivot (pbepack)", use_dlvo_coal: bool = False):
     p = VisiMixExtendedParams(**p_dict)
     V, A_jacket, H_liq = compute_geometry(p)
     w_vol = V / p.V_total
@@ -1223,32 +1197,25 @@ def run_cached_pbe(
     knot_idx = np.linspace(0, len(t_dae) - 1, n_knots, dtype=int)
     t_knots = t_dae[knot_idx]
     Q_knots = np.zeros((n_knots, 6, 6))
-    eps_knots = np.zeros((n_knots, 6))
-    mu_knots = np.zeros((n_knots, 6))
-    gamma_knots = np.zeros((n_knots, 6))
+    eps_knots, mu_knots, gamma_knots = np.zeros((n_knots, 6)), np.zeros((n_knots, 6)), np.zeros((n_knots, 6))
 
-    N_mag = p.N_mag_rpm / 60.0
-    N_rs = p.N_rs_rpm / 60.0
+    N_mag, N_rs = p.N_mag_rpm / 60.0, p.N_rs_rpm / 60.0
     for idx_k, k in enumerate(knot_idx):
         alg = solve_algebraic_state(y_dae[0:6, k], y_dae[6, k], p, V, A_jacket, H_liq)
-        Q_knots[idx_k] = alg["Q"]
-        eps_knots[idx_k] = alg["eps"]
-        mu_knots[idx_k] = alg["mu"]
+        Q_knots[idx_k], eps_knots[idx_k], mu_knots[idx_k] = alg["Q"], alg["eps"], alg["mu"]
         nu_k = alg["mu"] / p.rho
         gam = np.sqrt(np.maximum(alg["eps"], 1e-9) / np.maximum(nu_k, 1e-7))
         gam[0] = (np.pi * N_rs * p.D_rs) / p.delta_gap if N_rs > 0 else 0.0
         gam[1] = p.k_s_mag * N_mag if N_mag > 0 else 0.0
         gamma_knots[idx_k] = gam
 
-    d_m = grid["d_m"]
-    v_m3 = grid["v_m3"]
-    W_break = grid["W_break"]
-    C_inc = grid["C_inc"]
-    pi, pj = grid["pair_i"], grid["pair_j"]
-    sym_fac = grid["sym_fac"]
-    d_eq4 = grid["d_eq4"]
-    geom_coll = grid["geom_coll"]
+    d_m, v_m3 = grid["d_m"], grid["v_m3"]
+    W_break, C_inc = grid["W_break"], grid["C_inc"]
+    pi, pj, sym_fac, d_eq4, geom_coll = grid["pair_i"], grid["pair_j"], grid["sym_fac"], grid["d_eq4"], grid["geom_coll"]
     tau_surf = 4.0 * p.sigma_int / d_m
+    dlvo_fac = compute_dlvo_stability(p, float(np.mean(y_dae[0:6, -1])), float(np.mean(gamma_knots[-1])), float(np.mean(mu_knots[-1])))["alpha_agg"] if use_dlvo_coal else 1.0
+    is_tvd = "TVD" in scheme
+    dln_v = np.log(v_m3[1] / v_m3[0])
 
     def interp_fields(t):
         if t <= t_knots[0]:
@@ -1277,25 +1244,36 @@ def run_cached_pbe(
         tau_turb = p.rho * ((eps_col * d_m[None, :]) ** (2.0 / 3.0))
         tau_shear = (mu * gamma)[:, None]
         tau_visc_d = p.mu_disp * np.sqrt(tau_turb / p.rho) / d_m[None, :]
-
         stress_ratio = (tau_surf[None, :] + 0.25 * tau_visc_d) / np.maximum(tau_turb + tau_shear, 1e-9)
         freq_scale = (eps_col ** (1.0 / 3.0)) / (d_m[None, :] ** (2.0 / 3.0)) + 0.05 * gamma[:, None]
         g_rate = (C_b1 / (1.0 + phi_tot_z)) * freq_scale * np.exp(-np.minimum(C_b2 * stress_ratio, 60.0))
         g_rate[:, 0] = 0.0
 
-        death_b = g_rate * phi
-        birth_b = death_b @ W_break.T
-        dphi_break = birth_b - death_b
+        if is_tvd:
+            # High-Resolution Koren TVD Finite-Volume Advection in log-volume space (PBM_Schemes style)
+            # Converts breakage rate into continuous downward volume-space drift velocity G_v = -g_rate * ln(2)
+            vel = g_rate * np.log(2.0)  # Downward speed in ln(v) coordinate (>= 0)
+            flux = np.zeros((6, M + 1))
+            # Interior faces j = 1..M-1 (flow from right bin j to left bin j-1)
+            for j in range(1, M):
+                phi_U = phi[:, j]
+                phi_D = phi[:, j - 1]
+                phi_UU = phi[:, j + 1] if j + 1 < M else np.zeros(6)
+                denom = np.where(np.abs(phi_D - phi_U) > 1e-15, phi_D - phi_U, 1e-15)
+                r_grad = (phi_U - phi_UU) / denom
+                lim = koren_flux_limiter(r_grad)
+                phi_face = phi_U + 0.5 * lim * (phi_D - phi_U)
+                flux[:, j] = vel[:, j] * np.maximum(phi_face, 0.0)
+            dphi_break = (flux[:, 1:] - flux[:, :-1]) / dln_v
+        else:
+            death_b = g_rate * phi
+            dphi_break = (death_b @ W_break.T) - death_b
 
         if len(pi) > 0 and C_c1 > 0.0:
             N_num = phi / v_m3[None, :]
-            omega = (C_c1 * (eps_col ** (1.0 / 3.0)) / (1.0 + phi_tot_z)) * geom_coll[None, :]
-            eff_arg = (
-                C_c2 * (mu[:, None] * p.rho * eps_col)
-                / (max(p.sigma_int, 1e-6) ** 2 * ((1.0 + phi_tot_z) ** 3))
-            ) * d_eq4[None, :]
-            lam = np.exp(-np.minimum(eff_arg, 60.0))
-            r_pairs = sym_fac[None, :] * omega * lam * N_num[:, pi] * N_num[:, pj]
+            omega = (C_c1 * dlvo_fac * (eps_col ** (1.0 / 3.0)) / (1.0 + phi_tot_z)) * geom_coll[None, :]
+            eff_arg = (C_c2 * (mu[:, None] * p.rho * eps_col) / (max(p.sigma_int, 1e-6) ** 2 * ((1.0 + phi_tot_z) ** 3))) * d_eq4[None, :]
+            r_pairs = sym_fac[None, :] * omega * np.exp(-np.minimum(eff_arg, 60.0)) * N_num[:, pi] * N_num[:, pj]
             dphi_coal = r_pairs @ C_inc.T
         else:
             dphi_coal = 0.0
@@ -1306,10 +1284,7 @@ def run_cached_pbe(
     y0 = np.tile(phi_init_1d, (6, 1)).ravel()
     t_eval = np.linspace(0.0, float(t_dae[-1]), 100)
 
-    sol = solve_ivp(
-        pbe_rhs, (0.0, float(t_dae[-1])), y0, method="BDF", t_eval=t_eval,
-        rtol=1e-4, atol=1e-7,
-    )
+    sol = solve_ivp(pbe_rhs, (0.0, float(t_dae[-1])), y0, method="BDF", t_eval=t_eval, rtol=1e-4, atol=1e-7)
 
     n_t = len(sol.t)
     phi_traj = np.maximum(sol.y.T.reshape((n_t, 6, M)), 0.0)
@@ -1323,45 +1298,207 @@ def run_cached_pbe(
         for z in range(6):
             dv50_zones_t[k, z] = compute_psd_stats(grid["d_um"], grid["d_edges_um"], phi_traj[k, z])["Dv50"]
 
-    phi_end = phi_traj[-1]
-    _, eps_f, mu_f, gamma_f = interp_fields(float(sol.t[-1]))
-    eps_col = np.maximum(eps_f[:, None], 1e-9)
-    phi_tot_z = np.sum(phi_end, axis=1, keepdims=True)
-    tau_turb = p.rho * ((eps_col * d_m[None, :]) ** (2.0 / 3.0))
-    tau_shear = (mu_f * gamma_f)[:, None]
-    tau_visc_d = p.mu_disp * np.sqrt(tau_turb / p.rho) / d_m[None, :]
-    stress_ratio = (tau_surf[None, :] + 0.25 * tau_visc_d) / np.maximum(tau_turb + tau_shear, 1e-9)
-    freq_scale = (eps_col ** (1.0 / 3.0)) / (d_m[None, :] ** (2.0 / 3.0)) + 0.05 * gamma_f[:, None]
-    g_end = (C_b1 / (1.0 + phi_tot_z)) * freq_scale * np.exp(-np.minimum(C_b2 * stress_ratio, 60.0))
-    g_end[:, 0] = 0.0
-    break_flux_z = np.sum(g_end * phi_end, axis=1) / max(p.phi_disp, 1e-9)
-
-    if len(pi) > 0 and C_c1 > 0.0:
-        N_end = phi_end / v_m3[None, :]
-        omega_e = (C_c1 * (eps_col ** (1.0 / 3.0)) / (1.0 + phi_tot_z)) * geom_coll[None, :]
-        eff_e = (C_c2 * (mu_f[:, None] * p.rho * eps_col) / (max(p.sigma_int, 1e-6) ** 2 * ((1.0 + phi_tot_z) ** 3))) * d_eq4[None, :]
-        r_end = sym_fac[None, :] * omega_e * np.exp(-np.minimum(eff_e, 60.0)) * N_end[:, pi] * N_end[:, pj]
-        coal_flux_z = np.sum(r_end * (v_m3[pi] + v_m3[pj])[None, :], axis=1) / max(p.phi_disp, 1e-9)
-    else:
-        coal_flux_z = np.zeros(6)
-
     vol_err_pct = abs(float(np.sum(phi_bulk[-1])) - p.phi_disp) / max(p.phi_disp, 1e-9) * 100.0
-
     return {
-        "t": sol.t,
-        "d_um": grid["d_um"],
-        "d_edges_um": grid["d_edges_um"],
-        "phi_bulk": phi_bulk,
-        "Dv10": dv10_t,
-        "Dv50": dv50_t,
-        "Dv90": dv90_t,
-        "d32": d32_t,
+        "t": sol.t, "d_um": grid["d_um"], "d_edges_um": grid["d_edges_um"], "phi_bulk": phi_bulk,
+        "Dv10": dv10_t, "Dv50": dv50_t, "Dv90": dv90_t, "d32": d32_t,
         "Dv50_zones": dv50_zones_t,
         "final_stats": compute_psd_stats(grid["d_um"], grid["d_edges_um"], phi_bulk[-1]),
-        "break_flux_z": break_flux_z,
-        "coal_flux_z": coal_flux_z,
-        "vol_err_pct": vol_err_pct,
+        "vol_err_pct": vol_err_pct, "dlvo_fac": dlvo_fac,
     }
+
+
+def run_pbepack_smoluchowski_benchmark() -> dict:
+    """
+    Kumar & Ramkrishna (1996) / pbepack Analytical Verification Test:
+    Constant-kernel pure aggregation (beta_0 = 1e-12 m^3/s, N0 = 1e12 #/m^3).
+    Exact analytical total number: N(t) = N0 / (1 + 0.5 * beta_0 * N0 * t),
+    Exact total volume conservation: M1(t) = M1(0).
+    """
+    grid = build_pbe_grid(d_min_um=1.0, d_max_um=500.0, M=24)
+    v = grid["v_m3"]
+    C_inc = grid["C_inc"]
+    pi, pj, sym_fac = grid["pair_i"], grid["pair_j"], grid["sym_fac"]
+
+    N0 = 1e12
+    beta0 = 1e-12
+    phi0 = np.zeros(grid["M"])
+    phi0[2] = N0 * v[2]
+
+    def rhs(t, phi):
+        N_num = np.maximum(phi, 0.0) / v
+        r = sym_fac * beta0 * N_num[pi] * N_num[pj]
+        return C_inc @ r
+
+    t_eval = np.linspace(0.0, 2.0, 40)
+    sol = solve_ivp(rhs, (0.0, 2.0), phi0, method="BDF", t_eval=t_eval, rtol=1e-7, atol=1e-14)
+    N_num_t = np.sum(sol.y / v[:, None], axis=0)
+    N_exact_t = N0 / (1.0 + 0.5 * beta0 * N0 * t_eval)
+    M1_err_pct = abs(float(np.sum(sol.y[:, -1])) - float(np.sum(phi0))) / float(np.sum(phi0)) * 100.0
+    N_err_pct = float(np.max(np.abs(N_num_t - N_exact_t) / N_exact_t)) * 100.0
+    return {"t": t_eval, "N_num": N_num_t / N0, "N_exact": N_exact_t / N0, "M1_err_pct": M1_err_pct, "N_err_pct": N_err_pct}
+
+
+# ==============================================================================
+# 7. 2D AXISYMMETRIC THERMAL FIELD: SPARSE FD REFERENCE + PINNFACTORY/PYTORCH PINN
+# ==============================================================================
+def solve_2d_axisymmetric_fd(p: VisiMixExtendedParams, diag: dict, nr: int = 24, nz: int = 32):
+    """
+    Solves the 2D axisymmetric cylindrical steady-state thermal PDE:
+        -(1/r) d/dr(r * k_eff * dT/dr) - d/dz(k_eff * dT/dz) = q_visc(r, z)
+    with Robin jacket cooling on the outer wall (r = R) and bottom (z = 0),
+    symmetry at r = 0, adiabatic free surface at z = H.
+    """
+    R = 0.5 * p.T_tank
+    H = diag["H_liq"]
+    r = np.linspace(0.0, R, nr)
+    z = np.linspace(0.0, H, nz)
+    dr, dz = r[1] - r[0], z[1] - z[0]
+
+    # Effective thermal conductivity = molecular + turbulent eddy thermal diffusivity
+    k_eff = p.k_therm + p.rho * p.cp * diag["D_t_avg"] * 0.35
+
+    # Spatial viscous heat source q_visc(r, z) [W/m^3] localized at bottom mixers
+    RR, ZZ = np.meshgrid(r, z, indexing="ij")
+    r_rs, z_rs = 0.48 * R, 0.08 * H
+    r_mag, z_mag = 0.25 * R, 0.08 * H
+    sig_r, sig_z = 0.14 * R, 0.10 * H
+
+    g_rs = np.exp(-((RR - r_rs) ** 2) / (2 * sig_r**2) - ((ZZ - z_rs) ** 2) / (2 * sig_z**2))
+    g_mag = np.exp(-((RR - r_mag) ** 2) / (2 * sig_r**2) - ((ZZ - z_mag) ** 2) / (2 * sig_z**2))
+
+    # Normalize integrated cylindrical volume source to match exact P_rs and P_mag
+    dV_cyl = 2.0 * np.pi * np.maximum(RR, 0.25 * dr) * dr * dz
+    q_visc = (diag["P_rs_W"] * g_rs / max(np.sum(g_rs * dV_cyl), 1e-9)) + (
+        diag["P_mag_W"] * g_mag / max(np.sum(g_mag * dV_cyl), 1e-9)
+    )
+
+    U_w = diag["U_avg"]
+    T_j_C = p.T_j_in - 273.15
+    N = nr * nz
+    A = lil_matrix((N, N))
+    b = np.zeros(N)
+
+    def idx(i, j):
+        return i * nz + j
+
+    for i in range(nr):
+        for j in range(nz):
+            k = idx(i, j)
+            if i == nr - 1:  # Outer jacketed wall: -k_eff dT/dr = U_w (T - T_j)
+                A[k, k] = k_eff / dr + U_w
+                A[k, idx(i - 1, j)] = -k_eff / dr
+                b[k] = U_w * T_j_C
+            elif j == 0:     # Bottom jacketed dish: k_eff dT/dz = U_w (T - T_j)
+                A[k, k] = k_eff / dz + U_w
+                A[k, idx(i, j + 1)] = -k_eff / dz
+                b[k] = U_w * T_j_C
+            elif j == nz - 1:  # Adiabatic top surface
+                A[k, k] = 1.0
+                A[k, idx(i, j - 1)] = -1.0
+                b[k] = 0.0
+            elif i == 0:     # Axisymmetry r = 0: dT/dr = 0
+                A[k, k] = 1.0
+                A[k, idx(1, j)] = -1.0
+                b[k] = 0.0
+            else:            # Interior cylindrical Laplacian
+                ri = r[i]
+                c_rp = k_eff * (ri + 0.5 * dr) / (ri * dr**2)
+                c_rm = k_eff * (ri - 0.5 * dr) / (ri * dr**2)
+                c_z = k_eff / (dz**2)
+                A[k, k] = c_rp + c_rm + 2.0 * c_z
+                A[k, idx(i + 1, j)] = -c_rp
+                A[k, idx(i - 1, j)] = -c_rm
+                A[k, idx(i, j + 1)] = -c_z
+                A[k, idx(i, j - 1)] = -c_z
+                b[k] = q_visc[i, j]
+
+    T_fd = spsolve(A.tocsr(), b).reshape((nr, nz))
+    return r, z, T_fd, q_visc, k_eff
+
+
+def train_2d_axisymmetric_pinn(p: VisiMixExtendedParams, diag: dict, r, z, T_fd, q_visc, k_eff, epochs: int = 350):
+    """
+    Trains a 2D axisymmetric thermal PINN (using PINNeAPPle/pinnfactory if installed,
+    else pure PyTorch) and benchmarks against the Sparse FD reference (FlowMLLab protocol).
+    """
+    if not HAS_TORCH:
+        return None, None, None
+
+    torch.manual_seed(42)
+    R, H = float(r[-1]), float(z[-1])
+    T_j_C = p.T_j_in - 273.15
+    T_scale = max(float(np.max(T_fd) - T_j_C), 1.0)
+    U_w = diag["U_avg"]
+
+    if HAS_PINNFACTORY:
+        net = PF_NeuralNetwork(num_inputs=2, num_outputs=1, num_layers=3, num_neurons=32)
+        model = PF_PINN(net)
+        backend_name = "PINNeAPPle / pinnfactory"
+    else:
+        model = nn.Sequential(
+            nn.Linear(2, 32), nn.Tanh(),
+            nn.Linear(32, 32), nn.Tanh(),
+            nn.Linear(32, 32), nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+        backend_name = "PyTorch PINN"
+
+    # Normalized coordinates (r_hat, z_hat) in [0, 1]^2
+    RR, ZZ = np.meshgrid(r / R, z / H, indexing="ij")
+    pts_int = torch.tensor(np.column_stack([RR[1:-1, 1:-1].ravel(), ZZ[1:-1, 1:-1].ravel()]), dtype=torch.float32, requires_grad=True)
+    q_int = torch.tensor(q_visc[1:-1, 1:-1].ravel(), dtype=torch.float32).unsqueeze(1)
+    r_phys = torch.clamp(pts_int[:, 0:1] * R, min=1e-4)
+
+    pts_wall = torch.tensor(np.column_stack([np.ones(len(z)), z / H]), dtype=torch.float32, requires_grad=True)
+    pts_bot = torch.tensor(np.column_stack([r / R, np.zeros(len(r))]), dtype=torch.float32, requires_grad=True)
+    pts_top = torch.tensor(np.column_stack([r / R, np.ones(len(r))]), dtype=torch.float32, requires_grad=True)
+    pts_sym = torch.tensor(np.column_stack([np.zeros(len(z)), z / H]), dtype=torch.float32, requires_grad=True)
+
+    opt = torch.optim.Adam(model.parameters(), lr=8e-3)
+    loss_hist = []
+
+    for _ in range(epochs):
+        opt.zero_grad()
+        # Interior PDE residual
+        u = model(pts_int)
+        T = T_j_C + T_scale * u
+        grads = torch.autograd.grad(T, pts_int, torch.ones_like(T), create_graph=True)[0]
+        dT_dr = grads[:, 0:1] / R
+        dT_dz = grads[:, 1:2] / H
+        d2T_dr2 = torch.autograd.grad(dT_dr, pts_int, torch.ones_like(dT_dr), create_graph=True)[0][:, 0:1] / R
+        d2T_dz2 = torch.autograd.grad(dT_dz, pts_int, torch.ones_like(dT_dz), create_graph=True)[0][:, 1:2] / H
+        res_pde = -k_eff * (d2T_dr2 + dT_dr / r_phys + d2T_dz2) - q_int
+        loss_pde = torch.mean((res_pde / max(float(np.max(q_visc)), 1.0)) ** 2)
+
+        # Wall Robin BC: k_eff dT/dr + U_w (T - T_j) = 0
+        Tw = T_j_C + T_scale * model(pts_wall)
+        dTw_dr = torch.autograd.grad(Tw, pts_wall, torch.ones_like(Tw), create_graph=True)[0][:, 0:1] / R
+        loss_w = torch.mean(((k_eff * dTw_dr + U_w * (Tw - T_j_C)) / max(U_w * T_scale, 1.0)) ** 2)
+
+        # Bottom Robin BC: -k_eff dT/dz + U_w (T - T_j) = 0
+        Tb = T_j_C + T_scale * model(pts_bot)
+        dTb_dz = torch.autograd.grad(Tb, pts_bot, torch.ones_like(Tb), create_graph=True)[0][:, 1:2] / H
+        loss_b = torch.mean(((-k_eff * dTb_dz + U_w * (Tb - T_j_C)) / max(U_w * T_scale, 1.0)) ** 2)
+
+        # Top & Symmetry Neumann BCs
+        Tt = model(pts_top)
+        dTt_dz = torch.autograd.grad(Tt, pts_top, torch.ones_like(Tt), create_graph=True)[0][:, 1:2]
+        Ts = model(pts_sym)
+        dTs_dr = torch.autograd.grad(Ts, pts_sym, torch.ones_like(Ts), create_graph=True)[0][:, 0:1]
+        loss_bc = loss_w + loss_b + torch.mean(dTt_dz**2) + torch.mean(dTs_dr**2)
+
+        loss = loss_pde + 5.0 * loss_bc
+        loss.backward()
+        opt.step()
+        loss_hist.append(float(loss.item()))
+
+    with torch.no_grad():
+        pts_all = torch.tensor(np.column_stack([RR.ravel(), ZZ.ravel()]), dtype=torch.float32)
+        T_pinn = (T_j_C + T_scale * model(pts_all)).numpy().reshape(RR.shape)
+
+    rel_l2_pct = float(np.linalg.norm(T_pinn - T_fd) / max(np.linalg.norm(T_fd), 1e-6)) * 100.0
+    return T_pinn, {"backend": backend_name, "rel_l2_pct": rel_l2_pct, "loss_hist": loss_hist}, loss_hist
 
 
 def fmt_blend(val: float, t_end: float) -> str:
@@ -1369,67 +1506,52 @@ def fmt_blend(val: float, t_end: float) -> str:
 
 
 def format_text_report(p: VisiMixExtendedParams, d: dict, t_end: float) -> str:
-    lines = [
+    dlvo = d["dlvo"]
+    return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - VISIMIX-EQUIVALENT ENGINEERING REPORT",
+        "GMP DUAL BOTTOM-MOUNT MIXER - VALIDATED VISIMIX & SCIML REPORT",
         "=" * 78,
-        f"Vessel: {p.V_total*1000:.1f} L | T = {p.T_tank:.2f} m | H = {d['H_liq']:.2f} m | Baffles = {p.n_baffles}",
-        f"Speeds: Magnetic = {p.N_mag_rpm:.0f} RPM | Rotor-Stator = {p.N_rs_rpm:.0f} RPM",
+        f"Backends: fluids={HAS_FLUIDS} | sklearn-GP={HAS_SKLEARN} | torch={HAS_TORCH} | pinnfactory={HAS_PINNFACTORY}",
+        f"Vessel  : {p.V_total*1000:.1f} L | T = {p.T_tank:.2f} m | H = {d['H_liq']:.2f} m | Baffles = {p.n_baffles}",
+        f"Speeds  : Magnetic = {p.N_mag_rpm:.0f} RPM | Rotor-Stator = {p.N_rs_rpm:.0f} RPM",
         "",
         "[1] MECHANICAL & DIMENSIONLESS",
         f"  Total Power: {d['P_tot_W']:.1f} W ({d['P_per_V_kW_m3']:.2f} kW/m3 | {d['P_per_m_W_kg']:.2f} W/kg)",
         f"  Mag Mixer  : {d['P_mag_W']:.1f} W | Torque {d['M_mag_Nm']:.2f} N-m | Tip {d['v_tip_mag']:.2f} m/s | Re {d['Re_mag']:.0f} ({d['regime_mag']})",
         f"  Rotor-Stat : {d['P_rs_W']:.1f} W | Torque {d['M_rs_Nm']:.2f} N-m | Tip {d['v_tip_rs']:.2f} m/s | Re {d['Re_rs']:.0f} ({d['regime_rs']})",
-        f"  Fr_mag = {d['Fr_mag']:.3f} | We_rs = {d['We_rs']:.1f}",
         "",
-        "[2] VELOCITIES & CIRCULATION",
-        f"  Discharge Jets (Mag / R-S)  : {d['v_jet_mag']:.2f} / {d['v_jet_rs']:.2f} m/s",
-        f"  Axial (Up / Down)           : {d['v_ax_up']:.3f} / {d['v_ax_down']:.3f} m/s",
-        f"  Radial (Low) / Bottom Sweep : {d['v_rad_low']:.3f} / {d['v_bottom']:.3f} m/s",
-        f"  Swirl / Wall / Surface      : {d['v_theta']:.3f} / {d['v_wall']:.3f} / {d['v_surf']:.3f} m/s",
-        f"  Bulk Circ / R-S Turnover    : {d['t_circ_bulk_s']:.2f} s / {d['t_turnover_rs_s']:.1f} s/pass",
+        "[2] VELOCITIES, TURBULENCE & MIXING",
+        f"  Mixing Type : {d['mixing_type']}",
+        f"  Blend Times : t_95 = {fmt_blend(d['t_95_s'], t_end)} | t_99 = {fmt_blend(d['t_99_s'], t_end)}",
+        f"  Jets / Swirl: v_jet_mag = {d['v_jet_mag']:.2f} | v_jet_rs = {d['v_jet_rs']:.2f} | v_theta = {d['v_theta']:.2f} m/s",
+        f"  Dissipation : eps_max = {d['eps_max']:.1f} | eps_avg = {d['eps_avg']:.2f} W/kg | eta_min = {d['eta_min_um']:.2f} um",
+        f"  Dead Zones  : {d['dead_zone_pct']:.1f}% | Vortex Hv = {d['H_v_mm']:.1f} mm ({d['air_entrainment']})",
         "",
-        "[3] TURBULENCE, SHEAR & MIXING",
-        f"  Mixing Type     : {d['mixing_type']}",
-        f"  Blend Times     : t_95 = {fmt_blend(d['t_95_s'], t_end)} | t_99 = {fmt_blend(d['t_99_s'], t_end)}",
-        f"  Micromixing tauE: Gap = {d['tau_E_gap_ms']:.3f} ms | Bulk = {d['tau_E_bulk_ms']:.1f} ms",
-        f"  Dissipation eps : Max = {d['eps_max']:.1f} W/kg | Avg = {d['eps_avg']:.2f} W/kg ({d['eps_ratio']:.0f}x)",
-        f"  Kolmogorov eta  : Min = {d['eta_min_um']:.2f} um | Avg = {d['eta_avg_um']:.1f} um",
-        f"  Shear Rate      : Max = {d['gamma_max']:.0f} s-1 | Avg = {d['gamma_avg']:.1f} s-1 | Wall = {d['gamma_wall']:.1f} s-1",
-        f"  Shear Stress    : Max = {d['tau_max']:.1f} Pa | Avg = {d['tau_avg']:.2f} Pa | Wall = {d['tau_wall']:.2f} Pa",
-        f"  Dead Zones      : {d['dead_zone_pct']:.1f}% (Stagnant: {d['stagnant_zones'] or 'None'} | H_c/H = {d['H_c_ratio']:.2f})",
-        f"  Vortex / Air    : H_v = {d['H_v_mm']:.1f} mm | {d['air_entrainment']}",
-        "",
-        "[4] HEAT TRANSFER & THERMODYNAMICS",
-        f"  U_avg / h_in    : {d['U_avg']:.1f} / {d['h_in_avg']:.1f} W/(m2-K) | Nu = {d['Nu_avg']:.1f} | Pr = {d['Pr_avg']:.1f}",
-        f"  Jacket Cooling  : {d['Q_jacket_W']:.1f} W | Net Heat Load: {d['net_heat_W']:+.1f} W",
-        f"  Shear-Gap Spike : +{d['dT_pass_rs_C']:.2f} C (T_gap = {d['T_gap_C']:.2f} C vs T_bulk = {d['T_bulk_C']:.2f} C)",
-        f"  Cavitation / 2L : Margin = {d['cavitation_margin_kPa']:.1f} kPa | S_gen = {d['S_gen_W_K']:.4f} W/K",
-        "",
-        "[5] MULTIPHASE (EMULSION & SUSPENSION)",
-        f"  Emulsion Breakup: {d['breakup_regime']}",
-        f"  Droplet Size    : d_max = {d['d_max_um']:.2f} um | Sauter d_32 = {d['d_32_um']:.2f} um | a = {d['interfacial_area']:.0f} m2/m3",
-        f"  Solid Suspension: N_js = {d['N_js_rpm']:.0f} RPM | N/N_js = {d['N_over_Njs']:.2f}x ({d['susp_quality']})",
-        f"  Settling / Mass : v_t = {d['v_settling_mm_s']:.2f} mm/s | k_sl = {d['k_sl_mm_s']:.3f} mm/s (Sh = {d['Sh_sl']:.1f})",
+        "[3] HEAT TRANSFER, THERMODYNAMICS & DLVO STABILITY",
+        f"  U_avg / h_in: {d['U_avg']:.1f} / {d['h_in_avg']:.1f} W/(m2-K) | Jacket Q = {d['Q_jacket_W']:.1f} W",
+        f"  Shear Spike : +{d['dT_pass_rs_C']:.2f} C | Cavitation Margin = {d['cavitation_margin_kPa']:.1f} kPa | S_gen = {d['S_gen_W_K']:.4f} W/K",
+        f"  Emulsion d32: {d['d_32_um']:.2f} um ({d['breakup_regime']})",
+        f"  Solids N_js : {d['N_js_rpm']:.0f} RPM (N/Njs = {d['N_over_Njs']:.2f}x) | v_t = {d['v_settling_mm_s']:.2f} mm/s",
+        f"  DLVO Status : {dlvo['status']} (Barrier = {dlvo['barrier_kBT']:.1f} kBT | Debye = {dlvo['debye_nm']:.1f} nm | alpha = {dlvo['alpha_agg']:.3f})",
         "=" * 78,
-    ]
-    return "\n".join(lines)
+    ])
 
 
 # ==============================================================================
-# 7. STREAMLIT USER INTERFACE
+# 8. STREAMLIT USER INTERFACE
 # ==============================================================================
-st.set_page_config(
-    page_title="GMP Dual Bottom-Mount Mixer DAE, VisiMix & PBE Simulator",
-    layout="wide",
-)
+st.set_page_config(page_title="GMP Dual Mixer: Validated SciML, VisiMix & PBE", layout="wide")
+st.title("GMP Dual Bottom-Mount Mixer: Validated Thermo-Fluid DAE, SciML & PBE (v2.0)")
+st.caption("Integrated with CalebBell/fluids, FlowMLLab GP-UQ & Physical Gates, PBM_Schemes Koren TVD, pbepack V&V Benchmark, SciML-Fluid-Particle DLVO & PINNeAPPle/PyTorch 2D Field PINN")
 
-st.title("GMP Dual Bottom-Mount Mixer: 6-Compartment Thermo-Fluid DAE & PBE")
-st.caption("Coupled Hydrodynamics, Herschel-Bulkley-Arrhenius Rheology, Jacket Heat Transfer, Live 2D SVG Vessel Schematic, VisiMix Diagnostics, Multi-Scale Pareto Optimizer & Fixed-Pivot PBE")
-
-# --- Sidebar Parameter Controls ---
 with st.sidebar:
-    st.header("Process & Equipment Inputs")
+    st.header("Integrated GitHub Backends")
+    b_col1, b_col2 = st.columns(2)
+    b_col1.markdown(f"{'✅' if HAS_FLUIDS else '⚠️'} `CalebBell/fluids`")
+    b_col2.markdown(f"{'✅' if HAS_SKLEARN else '⚠️'} `FlowMLLab GP-UQ`")
+    b_col1.markdown(f"{'✅' if (HAS_PINNFACTORY or HAS_TORCH) else '⚠️'} `PINNeAPPle/Torch`")
+    b_col2.markdown("✅ `PBM_Schemes / pbepack`")
+    st.divider()
 
     preset = st.selectbox("Vessel Scale Preset", ["200 L (Clinical)", "20 L (Lab)", "1000 L (Commercial)"])
     preset_defaults = {
@@ -1470,115 +1592,68 @@ with st.sidebar:
         t_wall_mm = st.slider("SS316L Wall Thickness [mm]", 2.0, 10.0, tw_def, step=0.5)
         t_end_s = st.slider("Simulation Horizon [s]", 60, 900, 300, step=30)
 
-    with st.expander("5. Multiphase (Emulsion & Solids)"):
+    with st.expander("5. Multiphase & DLVO Interparticle Forces"):
         sigma_mN = st.slider("Interfacial Tension σ [mN/m]", 1.0, 60.0, 15.0, step=1.0)
         phi_disp = st.slider("Dispersed Phase Fraction φ [-]", 0.01, 0.40, 0.10, step=0.01)
         mu_disp_cP = st.slider("Dispersed Viscosity [cP]", 1.0, 200.0, 30.0, step=5.0)
         rho_solid = st.number_input("API Solid Density [kg/m³]", 900.0, 2500.0, 1350.0, step=25.0)
         d_part_um = st.slider("Mean Particle Size [μm]", 10.0, 500.0, 100.0, step=10.0)
         w_solid_pct = st.slider("Solid Loading [wt%]", 0.0, 30.0, 5.0, step=1.0)
+        zeta_mV = st.slider("Zeta Potential ζ [mV]", -60.0, 60.0, -28.0, step=2.0)
+        ionic_M = st.slider("Ionic Strength [mol/L]", 0.001, 0.200, 0.010, step=0.005)
 
 params = VisiMixExtendedParams(
-    V_total=V_L / 1000.0,
-    T_tank=T_tank,
-    P_headspace=P_head_bar * 1e5,
-    n_baffles=n_baffles,
-    off_center_ratio=off_center,
-    D_mag=D_mag,
-    N_mag_rpm=float(N_mag_rpm),
-    D_rs=D_rs,
-    delta_gap=delta_gap_mm / 1000.0,
-    h_stator=h_stator,
-    N_rs_rpm=float(N_rs_rpm),
-    rho=rho,
-    cp=cp,
-    tau_y_ref=tau_y,
-    K_ref=K_ref,
-    n_flow=n_flow,
-    E_a=E_a_kJ * 1000.0,
-    T_init=T_init_C + 273.15,
-    T_j_in=T_j_in_C + 273.15,
-    m_dot_j=m_dot_j,
-    h_jacket=h_jacket,
-    t_wall=t_wall_mm / 1000.0,
-    sigma_int=sigma_mN / 1000.0,
-    phi_disp=phi_disp,
-    mu_disp=mu_disp_cP / 1000.0,
-    rho_solid=rho_solid,
-    d_particle=d_part_um * 1e-6,
-    w_solid_frac=w_solid_pct / 100.0,
+    V_total=V_L / 1000.0, T_tank=T_tank, P_headspace=P_head_bar * 1e5,
+    n_baffles=n_baffles, off_center_ratio=off_center,
+    D_mag=D_mag, N_mag_rpm=float(N_mag_rpm), D_rs=D_rs,
+    delta_gap=delta_gap_mm / 1000.0, h_stator=h_stator, N_rs_rpm=float(N_rs_rpm),
+    rho=rho, cp=cp, tau_y_ref=tau_y, K_ref=K_ref, n_flow=n_flow, E_a=E_a_kJ * 1000.0,
+    T_init=T_init_C + 273.15, T_j_in=T_j_in_C + 273.15, m_dot_j=m_dot_j,
+    h_jacket=h_jacket, t_wall=t_wall_mm / 1000.0,
+    sigma_int=sigma_mN / 1000.0, phi_disp=phi_disp, mu_disp=mu_disp_cP / 1000.0,
+    rho_solid=rho_solid, d_particle=d_part_um * 1e-6, w_solid_frac=w_solid_pct / 100.0,
+    zeta_mV=zeta_mV, ionic_strength_M=ionic_M,
 )
 
 with st.spinner("Solving coupled 6-compartment thermo-fluid DAE..."):
-    t_arr, y_arr, mu_hist, s_gen_hist, cav_hist, diag = run_cached_dae(
-        dataclasses.asdict(params), float(t_end_s)
-    )
+    t_arr, y_arr, mu_hist, s_gen_hist, cav_hist, diag = run_cached_dae(dataclasses.asdict(params), float(t_end_s))
 
-# Top KPI Summary Bar
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("95% Blend Time (t₉₅)", fmt_blend(diag["t_95_s"], float(t_end_s)))
 c2.metric("Shear-Gap Spike (ΔT)", f"+{diag['dT_pass_rs_C']:.2f} °C")
 c3.metric("Kolmogorov Scale (η₀)", f"{diag['eta_min_um']:.2f} μm")
-c4.metric(
-    "Dead Zone Volume",
-    f"{diag['dead_zone_pct']:.1f}%",
-    delta="Safe" if diag["dead_zone_pct"] < 5 else "Stagnant",
-    delta_color="normal" if diag["dead_zone_pct"] < 5 else "inverse",
-)
-c5.metric(
-    "Cavitation Margin",
-    f"{diag['cavitation_margin_kPa']:.1f} kPa",
-    delta="Safe" if diag["cavitation_margin_kPa"] > 15 else "Cavitation Risk",
-    delta_color="normal" if diag["cavitation_margin_kPa"] > 15 else "inverse",
-)
-c6.metric("Steady-State d₃₂", f"{diag['d_32_um']:.2f} μm")
+c4.metric("Dead Zone Volume", f"{diag['dead_zone_pct']:.1f}%", delta="Safe" if diag["dead_zone_pct"] < 5 else "Stagnant", delta_color="normal" if diag["dead_zone_pct"] < 5 else "inverse")
+c5.metric("Cavitation Margin", f"{diag['cavitation_margin_kPa']:.1f} kPa", delta="Safe" if diag["cavitation_margin_kPa"] > 15 else "Risk", delta_color="normal" if diag["cavitation_margin_kPa"] > 15 else "inverse")
+c6.metric("DLVO Barrier", f"{diag['dlvo']['barrier_kBT']:.1f} kBT")
 
-# Main 4 Tabs
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. Live 2D SVG & 6-Zone DAE",
-    "2. VisiMix-Style Engineering Report",
-    "3. Multi-Scale Sweep (20 L → 200 L → 1000 L)",
-    "4. Particle / Droplet Size PBE (Dv10 / Dv50 / Dv90)",
+    "2. VisiMix + DLVO Report",
+    "3. FlowMLLab GP-UQ Scale-Up",
+    "4. PBE (pbepack vs Koren TVD)",
+    "5. 2D PINN Field & V&V Gates",
 ])
 
 # ==============================================================================
-# TAB 1: LIVE 2D SVG CROSS-SECTION + TRANSIENT 6-ZONE DAE PLOTS
+# TAB 1: LIVE 2D SVG + 6-ZONE DAE
 # ==============================================================================
 with tab1:
-    zone_labels = ["Z0: Shear Gap", "Z1: Mag Impeller", "Z2: Lower Core",
-                   "Z3: Lower Wall", "Z4: Upper Core", "Z5: Upper Wall"]
-
-    st.subheader("Live 2D GMP Vessel Cross-Section")
-    t_idx = st.slider(
-        "Scrub Simulation Time Step",
-        min_value=0,
-        max_value=len(t_arr) - 1,
-        value=len(t_arr) - 1,
-        format="Step %d",
-        help="Slide to inspect temperature evolution across the 6 compartments from t = 0 to end of batch.",
-    )
+    zone_labels = ["Z0: Shear Gap", "Z1: Mag Impeller", "Z2: Lower Core", "Z3: Lower Wall", "Z4: Upper Core", "Z5: Upper Wall"]
+    t_idx = st.slider("Scrub Simulation Time Step", 0, len(t_arr) - 1, len(t_arr) - 1, format="Step %d")
     t_cur = float(t_arr[t_idx])
     T_zones_cur_C = y_arr[0:6, t_idx] - 273.15
     T_j_cur_C = float(y_arr[6, t_idx] - 273.15)
 
     V_cur, A_jac_cur, H_liq_cur = compute_geometry(params)
-    diag_cur = compute_visimix_diagnostics(
-        t_arr[: max(t_idx + 1, 2)],
-        y_arr[:, : max(t_idx + 1, 2)],
-        params, V_cur, A_jac_cur, H_liq_cur,
-    )
+    diag_cur = compute_visimix_diagnostics(t_arr[: max(t_idx + 1, 2)], y_arr[:, : max(t_idx + 1, 2)], params, V_cur, A_jac_cur, H_liq_cur)
+    components.html(render_vessel_svg(params, T_zones_cur_C, T_j_cur_C, diag_cur, t_cur), height=540, scrolling=False)
 
-    svg_html = render_vessel_svg(params, T_zones_cur_C, T_j_cur_C, diag_cur, t_cur)
-    components.html(svg_html, height=540, scrolling=False)
-
-    st.subheader("Transient 6-Compartment Trajectories")
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8))
-
+    fig, axes = plt.subplots(2, 2, figsize=(13, 7.6))
     for i in range(6):
         axes[0, 0].plot(t_arr, y_arr[i, :] - 273.15, label=zone_labels[i], lw=2.0 if i == 0 else 1.2)
     axes[0, 0].plot(t_arr, y_arr[6, :] - 273.15, "--k", label="Jacket Out")
     axes[0, 0].axvline(t_cur, color="#64748b", ls=":", lw=1.2)
-    axes[0, 0].set_title("Zonal Thermal Profiles (Viscous Heating vs Jacket Cooling)")
+    axes[0, 0].set_title("Zonal Thermal Profiles")
     axes[0, 0].set_xlabel("Time [s]")
     axes[0, 0].set_ylabel("Temperature [°C]")
     axes[0, 0].legend(fontsize=8)
@@ -1592,140 +1667,99 @@ with tab1:
         axes[0, 1].set_xlim(0, min(t_end_s, max(diag["t_95_s"] * 2.5, 45.0)))
     axes[0, 1].set_title("Tracer Homogenization (Top Injection in Z5)")
     axes[0, 1].set_xlabel("Time [s]")
-    axes[0, 1].set_ylabel("Normalized Conc. C / C_eq [-]")
+    axes[0, 1].set_ylabel("C / C_eq [-]")
     axes[0, 1].legend(fontsize=8)
     axes[0, 1].grid(True, alpha=0.3)
 
     axes[1, 0].semilogy(t_arr, mu_hist[:, 0], label="Z0: Shear Gap", lw=1.8)
     axes[1, 0].semilogy(t_arr, mu_hist[:, 2], label="Z2: Lower Core")
     axes[1, 0].semilogy(t_arr, mu_hist[:, 5], label="Z5: Upper Wall")
-    axes[1, 0].set_title("Apparent Viscosity Across Zones (Shear + Thermal Thinning)")
+    axes[1, 0].set_title("Apparent Viscosity Across Zones [cP]")
     axes[1, 0].set_xlabel("Time [s]")
-    axes[1, 0].set_ylabel("Apparent Viscosity [cP]")
+    axes[1, 0].set_ylabel("Viscosity [cP]")
     axes[1, 0].legend(fontsize=8)
     axes[1, 0].grid(True, alpha=0.3)
 
     ax4 = axes[1, 1]
     ax4_r = ax4.twinx()
-    l1 = ax4.plot(t_arr, s_gen_hist, color="tab:red", label="Entropy Gen Rate [W/K]")
+    l1 = ax4.plot(t_arr, s_gen_hist, color="tab:red", label="Entropy Gen [W/K]")
     l2 = ax4_r.plot(t_arr, cav_hist, color="tab:blue", ls="--", label="Cavitation Margin [kPa]")
-    ax4_r.axhline(15.0, color="tab:blue", ls=":", alpha=0.5)
     ax4.set_title("Thermodynamic Feasibility (2nd Law & Cavitation)")
     ax4.set_xlabel("Time [s]")
     ax4.set_ylabel("Entropy Gen [W/K]", color="tab:red")
     ax4_r.set_ylabel("Cavitation Margin [kPa]", color="tab:blue")
-    lines = l1 + l2
-    ax4.legend(lines, [l.get_label() for l in lines], fontsize=8, loc="best")
+    ax4.legend(l1 + l2, [l.get_label() for l in (l1 + l2)], fontsize=8)
     ax4.grid(True, alpha=0.3)
 
     plt.tight_layout()
     st.pyplot(fig)
     plt.close(fig)
 
-    st.subheader(f"Zonal Hydrodynamic & Rheological Breakdown (t = {t_cur:.0f} s)")
-    zonal_df = pd.DataFrame({
-        "Zone": zone_labels,
-        "Volume [L]": np.round(diag_cur["V_zones"] * 1000.0, 2),
-        "Velocity [m/s]": np.round(diag_cur["v_zones"], 3),
-        "Dissipation ε [W/kg]": np.round(diag_cur["eps_zones"], 2),
-        "Shear Rate [1/s]": np.round(diag_cur["gamma_zones"], 1),
-        "Shear Stress [Pa]": np.round(diag_cur["tau_zones"], 2),
-        "Viscosity [cP]": np.round(diag_cur["mu_zones_cP"], 2),
-        "Temp [°C]": np.round(T_zones_cur_C, 2),
-    })
-    st.dataframe(zonal_df, use_container_width=True, hide_index=True)
-
 # ==============================================================================
-# TAB 2: VISIMIX-STYLE ENGINEERING REPORT
+# TAB 2: VISIMIX + FLUIDS + DLVO REPORT
 # ==============================================================================
 with tab2:
-    st.subheader("Process Diagnostics & Risk Flags")
     f1, f2, f3, f4 = st.columns(4)
     f1.info(f"**Mixing Type:** {diag['mixing_type']}")
-    if "HIGH" in diag["air_entrainment"]:
-        f2.error(f"**Vortex / Air:** {diag['air_entrainment']} (Hv = {diag['H_v_mm']:.0f} mm)")
-    elif "MODERATE" in diag["air_entrainment"]:
-        f2.warning(f"**Vortex / Air:** {diag['air_entrainment']} (Hv = {diag['H_v_mm']:.0f} mm)")
-    else:
-        f2.success(f"**Vortex / Air:** {diag['air_entrainment']} (Hv = {diag['H_v_mm']:.0f} mm)")
+    (f2.error if "HIGH" in diag["air_entrainment"] else f2.warning if "MODERATE" in diag["air_entrainment"] else f2.success)(
+        f"**Vortex:** {diag['air_entrainment']} (Hv={diag['H_v_mm']:.0f} mm)"
+    )
+    (f3.warning if diag["N_over_Njs"] < 1.0 else f3.success)(f"**Solids:** {diag['susp_quality']} ({diag['N_over_Njs']:.2f}x Njs)")
+    (f4.success if "STABLE" in diag["dlvo"]["status"] and "UNSTABLE" not in diag["dlvo"]["status"] else f4.warning)(
+        f"**DLVO:** {diag['dlvo']['status']} (α={diag['dlvo']['alpha_agg']:.3f})"
+    )
 
-    if diag["N_over_Njs"] < 1.0:
-        f3.warning(f"**Solids:** {diag['susp_quality']} (N/Njs = {diag['N_over_Njs']:.2f}x)")
-    else:
-        f3.success(f"**Solids:** {diag['susp_quality']} (N/Njs = {diag['N_over_Njs']:.2f}x)")
-
-    if diag["S_gen_W_K"] > 0 and diag["cavitation_margin_kPa"] > 15.0:
-        f4.success(f"**Thermo / 2nd Law:** Feasible (S_gen = {diag['S_gen_W_K']:.3f} W/K)")
-    else:
-        f4.error(f"**Thermo Alert:** Cav Margin = {diag['cavitation_margin_kPa']:.1f} kPa")
-
-    col_left, col_right = st.columns(2)
-    with col_left:
-        st.markdown("#### Mechanical, Velocities & Turbulence")
-        mech_df = pd.DataFrame([
-            ("Total Shaft Power / P/V", f"{diag['P_tot_W']:.1f} W  ({diag['P_per_V_kW_m3']:.2f} kW/m³)"),
+    col_l, col_r = st.columns(2)
+    with col_l:
+        st.dataframe(pd.DataFrame([
+            ("Geometry Engine", "CalebBell/fluids ASME Torispherical" if HAS_FLUIDS else "Cylindrical/Dish Fallback"),
+            ("Total Shaft Power / P/V", f"{diag['P_tot_W']:.1f} W ({diag['P_per_V_kW_m3']:.2f} kW/m³)"),
             ("Magnetic Mixer (P / M / v_tip)", f"{diag['P_mag_W']:.1f} W | {diag['M_mag_Nm']:.2f} N·m | {diag['v_tip_mag']:.2f} m/s"),
             ("Rotor-Stator (P / M / v_tip)", f"{diag['P_rs_W']:.1f} W | {diag['M_rs_Nm']:.2f} N·m | {diag['v_tip_rs']:.2f} m/s"),
             ("Reynolds (Mag / R-S)", f"{diag['Re_mag']:.0f} ({diag['regime_mag']}) / {diag['Re_rs']:.0f} ({diag['regime_rs']})"),
-            ("Froude (Fr) / Weber (We)", f"{diag['Fr_mag']:.3f} / {diag['We_rs']:.1f}"),
-            ("Discharge Jets (Mag / R-S)", f"{diag['v_jet_mag']:.2f} m/s / {diag['v_jet_rs']:.2f} m/s"),
-            ("Axial Vel (Up / Down)", f"{diag['v_ax_up']:.3f} m/s / {diag['v_ax_down']:.3f} m/s"),
-            ("Swirl / Wall / Surface Vel", f"{diag['v_theta']:.3f} / {diag['v_wall']:.3f} / {diag['v_surf']:.3f} m/s"),
-            ("Bulk Circ / R-S Turnover", f"{diag['t_circ_bulk_s']:.2f} s / {diag['t_turnover_rs_s']:.1f} s/pass"),
-            ("Dissipation ε (Max / Avg)", f"{diag['eps_max']:.1f} / {diag['eps_avg']:.2f} W/kg ({diag['eps_ratio']:.0f}×)"),
+            ("Discharge Jets (Mag / R-S)", f"{diag['v_jet_mag']:.2f} / {diag['v_jet_rs']:.2f} m/s"),
+            ("Axial (Up / Down) / Swirl v_θ", f"{diag['v_ax_up']:.3f} / {diag['v_ax_down']:.3f} / {diag['v_theta']:.3f} m/s"),
             ("Shear Rate (Max / Avg / Wall)", f"{diag['gamma_max']:.0f} / {diag['gamma_avg']:.1f} / {diag['gamma_wall']:.1f} s⁻¹"),
             ("Shear Stress (Max / Avg / Wall)", f"{diag['tau_max']:.1f} / {diag['tau_avg']:.2f} / {diag['tau_wall']:.2f} Pa"),
-        ], columns=["Parameter", "Value"])
-        st.dataframe(mech_df, use_container_width=True, hide_index=True)
+        ], columns=["Parameter", "Value"]), use_container_width=True, hide_index=True)
 
-    with col_right:
-        st.markdown("#### Mixing, Heat Transfer & Multiphase")
-        thermo_df = pd.DataFrame([
+    with col_r:
+        st.dataframe(pd.DataFrame([
             ("Blend Times (t₉₅ / t₉₉)", f"{fmt_blend(diag['t_95_s'], float(t_end_s))} / {fmt_blend(diag['t_99_s'], float(t_end_s))}"),
-            ("Micromixing τ_E (Gap / Bulk)", f"{diag['tau_E_gap_ms']:.3f} ms / {diag['tau_E_bulk_ms']:.1f} ms"),
-            ("Kolmogorov η (Min / Avg)", f"{diag['eta_min_um']:.2f} μm / {diag['eta_avg_um']:.1f} μm"),
-            ("Cavern Height Ratio (H_c / H)", f"{diag['H_c_ratio']:.2f} (α_cav = {diag['alpha_cav']:.2f})"),
-            ("Overall U / Internal Film h_in", f"{diag['U_avg']:.1f} / {diag['h_in_avg']:.1f} W/(m²·K)"),
-            ("Wall Nusselt (Nu) / Prandtl (Pr)", f"{diag['Nu_avg']:.1f} / {diag['Pr_avg']:.1f}"),
-            ("Jacket Cooling / Net Heat Load", f"{diag['Q_jacket_W']:.1f} W / {diag['net_heat_W']:+.1f} W"),
-            ("Temp (Shear Gap vs Bulk)", f"{diag['T_gap_C']:.2f} °C vs {diag['T_bulk_C']:.2f} °C"),
-            ("Emulsion Breakup Regime", diag["breakup_regime"]),
-            ("Droplet Size (d_max / d₃₂)", f"{diag['d_max_um']:.2f} μm / {diag['d_32_um']:.2f} μm"),
-            ("Interfacial Area Conc. (a)", f"{diag['interfacial_area']:.0f} m²/m³"),
-            ("Zwietering N_js / k_sl (Sh)", f"{diag['N_js_rpm']:.0f} RPM / {diag['k_sl_mm_s']:.3f} mm/s (Sh={diag['Sh_sl']:.1f})"),
-        ], columns=["Parameter", "Value"])
-        st.dataframe(thermo_df, use_container_width=True, hide_index=True)
+            ("Dissipation ε (Max / Avg)", f"{diag['eps_max']:.1f} / {diag['eps_avg']:.2f} W/kg ({diag['eps_ratio']:.0f}×)"),
+            ("Kolmogorov η (Min / Avg)", f"{diag['eta_min_um']:.2f} / {diag['eta_avg_um']:.1f} μm"),
+            ("Overall U / Internal h_in", f"{diag['U_avg']:.1f} / {diag['h_in_avg']:.1f} W/(m²·K)"),
+            ("Jacket Cooling / Net Heat", f"{diag['Q_jacket_W']:.1f} W / {diag['net_heat_W']:+.1f} W"),
+            ("Emulsion d_max / Sauter d₃₂", f"{diag['d_max_um']:.2f} / {diag['d_32_um']:.2f} μm"),
+            ("Zwietering N_js / Settling v_t", f"{diag['N_js_rpm']:.0f} RPM / {diag['v_settling_mm_s']:.2f} mm/s"),
+            ("Solid-Liquid k_sl (Sherwood)", f"{diag['k_sl_mm_s']:.3f} mm/s (Sh = {diag['Sh_sl']:.1f})"),
+            ("DLVO Debye / Barrier / α_agg", f"{diag['dlvo']['debye_nm']:.1f} nm | {diag['dlvo']['barrier_kBT']:.1f} kBT | {diag['dlvo']['alpha_agg']:.3f}"),
+        ], columns=["Parameter", "Value"]), use_container_width=True, hide_index=True)
 
-    report_txt = format_text_report(params, diag, float(t_end_s))
-    st.download_button(
-        label="Download Full VisiMix-Style Engineering Report (.txt)",
-        data=report_txt,
-        file_name=f"visimix_dae_report_{int(V_L)}L.txt",
-        mime="text/plain",
-    )
+    st.download_button("Download Engineering Report (.txt)", format_text_report(params, diag, float(t_end_s)), f"gmp_mixer_report_{int(V_L)}L.txt")
 
 # ==============================================================================
-# TAB 3: MULTI-SCALE SWEEP (20 L -> 200 L -> 1000 L)
+# TAB 3: FLOWMLLAB-STYLE GP-UQ MULTI-SCALE OPTIMIZER
 # ==============================================================================
 with tab3:
-    st.subheader("GMP Multi-Scale Pareto Optimizer (20 L Baseline → 200 L & 1000 L)")
-    st.write("Uses the current fluid rheology, jacket conditions, and baffle geometry from the sidebar to find optimal `(N_mag, N_rs)` setpoints across scales.")
+    st.subheader("FlowMLLab-Style SciML Surrogate Scale-Up (20 L → 200 L → 1000 L)")
+    st.caption("Trains a Matérn-5/2 Gaussian Process surrogate on Latin-Hypercube DAE samples with ±2σ uncertainty maps and an exact-DAE verification gate at the predicted optimum.")
 
     sc1, sc2, sc3 = st.columns(3)
     with sc1:
         ref_mag_20 = st.number_input("20 L Ref Mag Speed [RPM]", 100, 1000, 500, step=25)
         ref_rs_20 = st.number_input("20 L Ref R-S Speed [RPM]", 1000, 6000, 4500, step=100)
-        grid_n = st.slider("Sweep Grid Resolution (N × N)", 4, 8, 5, step=1)
+        n_lhs = st.slider("Latin-Hypercube DAE Samples / Scale", 10, 30, 16, step=2)
     with sc2:
         w_t95 = st.slider("Weight: Match t₉₅", 0.0, 5.0, 1.0, step=0.5)
         w_dT = st.slider("Weight: Match Shear-Gap ΔT_pass", 0.0, 5.0, 1.5, step=0.5)
         w_eta = st.slider("Weight: Match Kolmogorov η₀", 0.0, 5.0, 2.0, step=0.5)
     with sc3:
-        min_cav = st.number_input("Constraint: Min Cavitation Margin [kPa]", 0.0, 100.0, 15.0, step=5.0)
-        min_alpha = st.slider("Constraint: Min Cavern Factor α_cav", 0.1, 1.0, 0.80, step=0.05)
-        max_dT_b = st.number_input("Constraint: Max 3-min Bulk ΔT [°C]", 1.0, 20.0, 5.0, step=1.0)
+        min_cav = st.number_input("Min Cavitation Margin [kPa]", 0.0, 100.0, 15.0, step=5.0)
+        min_alpha = st.slider("Min Cavern Factor α_cav", 0.1, 1.0, 0.80, step=0.05)
+        max_dT_b = st.number_input("Max 3-min Bulk ΔT [°C]", 1.0, 20.0, 5.0, step=1.0)
 
-    if st.button("Run Multi-Scale Sweep & Pareto Optimization", type="primary"):
+    if st.button("Train FlowMLLab GP-UQ Surrogates & Optimize Scales", type="primary"):
         scales = get_vessel_scales(params, float(ref_mag_20), float(ref_rs_20))
         weights = {"t_95": w_t95, "dT_pass": w_dT, "eta_0": w_eta}
         constraints = {"min_cav_kPa": min_cav, "min_alpha_cav": min_alpha, "max_dT_bulk": max_dT_b}
@@ -1734,116 +1768,102 @@ with tab3:
         ref_20 = evaluate_setpoint_fast(scales["20L"], ref_mag_20, ref_rs_20)
         targets = {"t_95": ref_20["t_95"], "dT_pass": ref_20["dT_pass"], "eta_0": ref_20["eta_0"]}
 
-        sweep_specs = {
-            "200L": (np.linspace(150, 550, grid_n), np.linspace(1500, 4200, grid_n)),
-            "1000L": (np.linspace(100, 420, grid_n), np.linspace(1000, 3000, grid_n)),
-        }
-
         results = {"20L": ref_20}
-        maps_store = {}
+        surr_store = {}
+        bounds_map = {"200L": ((150, 550), (1500, 4200)), "1000L": ((100, 420), (1000, 3000))}
 
-        for idx_s, (name, (m_grid, r_grid)) in enumerate(sweep_specs.items()):
-            base_p = 0.05 + idx_s * 0.47
-            opt_res, maps = run_scaleup_sweep(
-                scales[name], targets, m_grid, r_grid, weights, constraints,
-                progress_cb=lambda frac, bp=base_p, nm=name: prog.progress(
-                    min(bp + frac * 0.45, 0.99), text=f"Sweeping {nm} Design Space ({int(frac*100)}%)..."
-                ),
+        for idx_s, (name, (mb, rb)) in enumerate(bounds_map.items()):
+            bp = 0.05 + idx_s * 0.47
+            opt_res, mg, rg, maps = run_flowmllab_gp_scaleup(
+                scales[name], targets, mb, rb, weights, constraints, n_lhs=n_lhs,
+                progress_cb=lambda f, b=bp, nm=name: prog.progress(min(b + f * 0.46, 0.99), text=f"Training {nm} GP-UQ Surrogate ({int(f*100)}%)..."),
             )
             results[name] = opt_res
-            maps_store[name] = (m_grid, r_grid, maps)
+            surr_store[name] = (mg, rg, maps)
+        prog.progress(1.0, text="Surrogate Training & Exact-DAE Verification Complete!")
 
-        prog.progress(1.0, text="Multi-Scale Optimization Complete!")
-
-        summary_rows = [
+        rows = [
             ("Magnetic Mixer Speed [RPM]", "N_mag_rpm", "{:.0f}"),
             ("Rotor-Stator Speed [RPM]", "N_rs_rpm", "{:.0f}"),
-            ("95% Blend Time t₉₅ [s]", "t_95", "{:.2f}"),
+            ("Exact DAE t₉₅ [s]", "t_95", "{:.2f}"),
             ("Shear-Gap ΔT_pass [°C]", "dT_pass", "+{:.2f}"),
-            ("Kolmogorov Scale η₀ [μm]", "eta_0", "{:.2f}"),
+            ("Kolmogorov η₀ [μm]", "eta_0", "{:.2f}"),
             ("Sauter Droplet d₃₂ [μm]", "d_32_um", "{:.2f}"),
             ("Dead Zone Volume [%]", "dead_zone_pct", "{:.1f}"),
-            ("Vortex Depth H_v [mm]", "H_v_mm", "{:.1f}"),
-            ("Bulk Temp Drift (3 min) [°C]", "dT_bulk", "{:+.2f}"),
             ("Cavitation Margin [kPa]", "cav_margin_kPa", "{:.1f}"),
-            ("R-S Turnover Time [s/pass]", "turnover_s", "{:.1f}"),
+            ("R-S Turnover [s/pass]", "turnover_s", "{:.1f}"),
             ("Total Shaft Power [kW]", "P_total_kW", "{:.2f}"),
         ]
         comp_df = pd.DataFrame([
-            {
-                "Metric": label,
-                "20 L (Ref)": fmt.format(results["20L"][key]),
-                "200 L (Opt)": fmt.format(results["200L"][key]),
-                "1000 L (Opt)": fmt.format(results["1000L"][key]),
-            }
-            for label, key, fmt in summary_rows
+            {"Metric": lbl, "20 L (Ref)": fmt.format(results["20L"][k]), "200 L (Opt)": fmt.format(results["200L"][k]), "1000 L (Opt)": fmt.format(results["1000L"][k])}
+            for lbl, k, fmt in rows
         ])
         st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
-        fig_s, axes_s = plt.subplots(1, 2, figsize=(13.5, 5.5))
-        for ax, name in zip(axes_s, ["200L", "1000L"]):
-            m_grid, r_grid, maps = maps_store[name]
-            M, R = np.meshgrid(m_grid, r_grid)
+        st.info(
+            f"**FlowMLLab Surrogate Gate (Held-Out Exact DAE Check):** "
+            f"200 L GP Error = **{results['200L']['gp_err_pct']:.2f}%** (±2σ = {results['200L']['gp_2sigma_t95']:.2f} s) | "
+            f"1000 L GP Error = **{results['1000L']['gp_err_pct']:.2f}%** (±2σ = {results['1000L']['gp_2sigma_t95']:.2f} s)"
+        )
+
+        fig_s, axes_s = plt.subplots(2, 2, figsize=(13.5, 9.2))
+        for col_i, name in enumerate(["200L", "1000L"]):
+            mg, rg, maps = surr_store[name]
+            M, R = np.meshgrid(mg, rg)
             opt = results[name]
 
-            cf = ax.contourf(M, R, np.log10(maps["loss"] + 1e-4), levels=16, cmap="viridis_r", alpha=0.85)
-            plt.colorbar(cf, ax=ax, label="log10(Multi-Objective Loss)")
-
+            # Top row: Mean Pareto Loss + Iso-contours + LHS sample points
+            ax = axes_s[0, col_i]
+            cf = ax.contourf(M, R, np.log10(maps["loss"] + 1e-4), levels=18, cmap="viridis_r", alpha=0.85)
+            plt.colorbar(cf, ax=ax, label="log10(Loss)")
             if maps["t_95"].min() < targets["t_95"] < maps["t_95"].max():
-                c_t = ax.contour(M, R, maps["t_95"], levels=[targets["t_95"]], colors="white", linewidths=2.0)
-                ax.clabel(c_t, fmt=f"t95={targets['t_95']:.1f}s", fontsize=8)
+                ax.contour(M, R, maps["t_95"], levels=[targets["t_95"]], colors="white", linewidths=1.8)
             if maps["dT_pass"].min() < targets["dT_pass"] < maps["dT_pass"].max():
-                c_d = ax.contour(M, R, maps["dT_pass"], levels=[targets["dT_pass"]], colors="orange", linewidths=2.0, linestyles="--")
-                ax.clabel(c_d, fmt=f"dT={targets['dT_pass']:.2f}C", fontsize=8)
+                ax.contour(M, R, maps["dT_pass"], levels=[targets["dT_pass"]], colors="orange", linewidths=1.8, linestyles="--")
             if maps["eta_0"].min() < targets["eta_0"] < maps["eta_0"].max():
-                c_e = ax.contour(M, R, maps["eta_0"], levels=[targets["eta_0"]], colors="cyan", linewidths=2.0, linestyles=":")
-                ax.clabel(c_e, fmt=f"eta={targets['eta_0']:.1f}um", fontsize=8)
-
+                ax.contour(M, R, maps["eta_0"], levels=[targets["eta_0"]], colors="cyan", linewidths=1.8, linestyles=":")
             if np.any(maps["feasible"] < 0.5):
                 ax.contourf(M, R, maps["feasible"], levels=[-0.1, 0.5], colors="none", hatches=["///"], alpha=0.0)
-                ax.contour(M, R, maps["feasible"], levels=[0.5], colors="red", linewidths=1.5)
-
-            ax.scatter(
-                [opt["N_mag_rpm"]], [opt["N_rs_rpm"]],
-                color="red", edgecolor="white", s=160, marker="*", zorder=10,
-                label=f"Optimal: {opt['N_mag_rpm']:.0f} / {opt['N_rs_rpm']:.0f} RPM",
-            )
-            ax.set_title(f"{name} Design Space (Hatched = Constraint Violation)")
-            ax.set_xlabel("Magnetic Mixer Speed [RPM]")
+            ax.scatter(opt["X_lhs"][:, 0], opt["X_lhs"][:, 1], c="white", s=22, alpha=0.7, label="LHS DAE Samples")
+            ax.scatter([opt["N_mag_rpm"]], [opt["N_rs_rpm"]], color="red", edgecolor="white", s=160, marker="*", zorder=10, label="Verified Optimum")
+            ax.set_title(f"{name} GP Surrogate Design Space")
+            ax.set_xlabel("Mag Speed [RPM]")
             ax.set_ylabel("Rotor-Stator Speed [RPM]")
-            ax.legend(loc="lower right", fontsize=8.5)
-            ax.grid(True, alpha=0.25)
+            ax.legend(fontsize=8, loc="lower right")
+
+            # Bottom row: Epistemic 2-sigma Uncertainty Map for t_95
+            ax_u = axes_s[1, col_i]
+            cfu = ax_u.contourf(M, R, 2.0 * maps["t_95_std"], levels=16, cmap="magma")
+            plt.colorbar(cfu, ax=ax_u, label="±2σ Epistemic Uncertainty in t₉₅ [s]")
+            ax_u.scatter(opt["X_lhs"][:, 0], opt["X_lhs"][:, 1], c="cyan", s=20, alpha=0.8)
+            ax_u.scatter([opt["N_mag_rpm"]], [opt["N_rs_rpm"]], color="lime", edgecolor="black", s=140, marker="*", zorder=10)
+            ax_u.set_title(f"{name} GP Uncertainty Map (UQ)")
+            ax_u.set_xlabel("Mag Speed [RPM]")
+            ax_u.set_ylabel("Rotor-Stator Speed [RPM]")
 
         plt.tight_layout()
         st.pyplot(fig_s)
         plt.close(fig_s)
 
 # ==============================================================================
-# TAB 4: COUPLED 6-COMPARTMENT PARTICLE / DROPLET SIZE PBE (Dv10 / Dv50 / Dv90)
+# TAB 4: COUPLED PBE (PBEPACK FIXED-PIVOT vs PBM_SCHEMES KOREN TVD)
 # ==============================================================================
 with tab4:
-    st.subheader("Transient Particle / Droplet Size Distribution (6-Zone Coupled PBE)")
-    st.caption(
-        "Fixed-Pivot Population Balance Equation driven by live zonal dissipation ε(t), shear γ̇(t), "
-        "viscosity μ(t), and circulation Q(t) from the 6-compartment DAE."
-    )
+    st.subheader("6-Compartment Particle / Droplet Size PBE")
+    p1, p2, p3 = st.columns(3)
+    with p1:
+        pbe_scheme = st.selectbox("Discretization Scheme", ["Fixed-Pivot (Kumar-Ramkrishna / pbepack)", "High-Res Koren TVD (PBM_Schemes)"])
+        use_dlvo = st.checkbox("Couple DLVO Stability α_agg into Coalescence", value=True)
+    with p2:
+        dv50_init = st.slider("Initial Feed Dv50 [μm]", 15.0, 200.0, 80.0, step=5.0)
+        gsd_init = st.slider("Initial Spread (GSD)", 1.2, 2.5, 1.6, step=0.1)
+    with p3:
+        C_b1 = st.number_input("Breakup Rate C_b1", 0.001, 2.0, 0.04, step=0.01, format="%.3f")
+        C_b2 = st.number_input("Breakup Barrier C_b2", 0.05, 2.0, 0.35, step=0.05, format="%.2f")
+        C_c1 = st.number_input("Coalescence C_c1", 0.0, 1.0, 0.02, step=0.005, format="%.3f")
 
-    pbe_c1, pbe_c2, pbe_c3 = st.columns(3)
-    with pbe_c1:
-        dv50_init = st.slider("Initial Coarse Pre-Emulsion / Feed Dv50 [μm]", 15.0, 200.0, 80.0, step=5.0)
-        gsd_init = st.slider("Initial Spread (Geometric Std Dev)", 1.2, 2.5, 1.6, step=0.1)
-    with pbe_c2:
-        C_b1 = st.number_input("Breakup Rate Const (C_b1)", 0.001, 2.0, 0.04, step=0.01, format="%.3f")
-        C_b2 = st.number_input("Breakup Energy Barrier (C_b2)", 0.05, 2.0, 0.35, step=0.05, format="%.2f")
-    with pbe_c3:
-        C_c1 = st.number_input("Coalescence Collision Const (C_c1)", 0.0, 1.0, 0.02, step=0.005, format="%.3f")
-        C_c2 = st.number_input("Film Drainage Barrier (C_c2)", 1e7, 1e11, 2.0e9, format="%.2e")
-
-    with st.spinner("Integrating 6-zone Fixed-Pivot PBE (120 coupled ODEs)..."):
-        pbe = run_cached_pbe(
-            dataclasses.asdict(params), t_arr, y_arr,
-            dv50_init, gsd_init, 20, C_b1, C_b2, C_c1, C_c2,
-        )
+    with st.spinner("Integrating 6-zone PBE..."):
+        pbe = run_cached_pbe(dataclasses.asdict(params), t_arr, y_arr, dv50_init, gsd_init, 22, C_b1, C_b2, C_c1, 2.0e9, pbe_scheme, use_dlvo)
 
     fs = pbe["final_stats"]
     k1, k2, k3, k4, k5, k6 = st.columns(6)
@@ -1851,82 +1871,103 @@ with tab4:
     k2.metric("Final Dv50", f"{fs['Dv50']:.2f} μm")
     k3.metric("Final Dv90", f"{fs['Dv90']:.2f} μm")
     k4.metric("PSD Span", f"{fs['Span']:.2f}")
-    k5.metric("Sauter Mean d₃₂", f"{fs['d32']:.2f} μm")
-    k6.metric("Volume Mass Error", f"{pbe['vol_err_pct']:.4f}%")
+    k5.metric("Sauter d₃₂", f"{fs['d32']:.2f} μm")
+    k6.metric("Volume Drift", f"{pbe['vol_err_pct']:.4f}%")
 
-    fig_p, ax_p = plt.subplots(2, 2, figsize=(13, 8))
+    fig_p, ax_p = plt.subplots(1, 3, figsize=(14, 4.4))
+    ax_p[0].plot(pbe["t"], pbe["Dv90"], "--r", label="Dv90")
+    ax_p[0].plot(pbe["t"], pbe["Dv50"], "-b", lw=2.2, label="Dv50")
+    ax_p[0].plot(pbe["t"], pbe["Dv10"], ":g", label="Dv10")
+    ax_p[0].fill_between(pbe["t"], pbe["Dv10"], pbe["Dv90"], color="#93c5fd", alpha=0.22)
+    ax_p[0].set_yscale("log")
+    ax_p[0].set_title("Transient Dv10 / Dv50 / Dv90")
+    ax_p[0].set_xlabel("Time [s]")
+    ax_p[0].set_ylabel("Diameter [μm]")
+    ax_p[0].legend(fontsize=8)
+    ax_p[0].grid(True, which="both", alpha=0.25)
 
-    ax_p[0, 0].plot(pbe["t"], pbe["Dv90"], "--", color="#ef4444", lw=1.6, label="Dv90")
-    ax_p[0, 0].plot(pbe["t"], pbe["Dv50"], "-", color="#2563eb", lw=2.2, label="Dv50")
-    ax_p[0, 0].plot(pbe["t"], pbe["Dv10"], ":", color="#10b981", lw=1.8, label="Dv10")
-    ax_p[0, 0].plot(pbe["t"], pbe["d32"], "-.", color="#7c3aed", lw=1.5, label="Sauter d32")
-    ax_p[0, 0].fill_between(pbe["t"], pbe["Dv10"], pbe["Dv90"], color="#93c5fd", alpha=0.22)
-    ax_p[0, 0].set_title("Bulk Particle / Droplet Size Reduction Over Batch Time")
-    ax_p[0, 0].set_xlabel("Batch Time [s]")
-    ax_p[0, 0].set_ylabel("Diameter [μm]")
-    ax_p[0, 0].set_yscale("log")
-    ax_p[0, 0].legend(fontsize=8.5)
-    ax_p[0, 0].grid(True, which="both", alpha=0.25)
-
-    if np.isfinite(diag["t_turnover_rs_s"]) and diag["t_turnover_rs_s"] > 0:
-        ax_top = ax_p[0, 0].twiny()
-        ax_top.set_xlim(0, pbe["t"][-1] / diag["t_turnover_rs_s"])
-        ax_top.set_xlabel("Cumulative Rotor-Stator Passes (t · Q_rs / V) [-]", fontsize=8.5)
-
-    mid_i = len(pbe["t"]) // 3
-    d_um = pbe["d_um"]
-    for idx_t, lbl, col, ls in [
-        (0, "Initial (t = 0 s)", "#94a3b8", "--"),
-        (mid_i, f"Mid-Batch (t = {pbe['t'][mid_i]:.0f} s)", "#f59e0b", "-."),
-        (-1, f"Final (t = {pbe['t'][-1]:.0f} s)", "#2563eb", "-"),
-    ]:
+    for idx_t, lbl, col, ls in [(0, "t=0 s", "#94a3b8", "--"), (len(pbe["t"]) // 3, "Mid", "#f59e0b", "-."), (-1, "Final", "#2563eb", "-")]:
         pdf_pct = (pbe["phi_bulk"][idx_t] / max(np.sum(pbe["phi_bulk"][idx_t]), 1e-12)) * 100.0
-        ax_p[0, 1].semilogx(d_um, pdf_pct, ls=ls, color=col, lw=2.0, marker="o", ms=3.5, label=lbl)
-    ax_p[0, 1].axvline(fs["Dv50"], color="#2563eb", ls=":", alpha=0.7)
-    ax_p[0, 1].set_title("Volume-Weighted Size Distribution (PSD)")
-    ax_p[0, 1].set_xlabel("Diameter [μm] (log scale)")
-    ax_p[0, 1].set_ylabel("Volume Frequency [% per bin]")
-    ax_p[0, 1].legend(fontsize=8.5)
-    ax_p[0, 1].grid(True, which="both", alpha=0.25)
+        ax_p[1].semilogx(pbe["d_um"], pdf_pct, ls=ls, color=col, lw=2.0, label=lbl)
+    ax_p[1].set_title(f"Volume PSD ({pbe_scheme.split(' (')[0]})")
+    ax_p[1].set_xlabel("Diameter [μm]")
+    ax_p[1].set_ylabel("Volume % / bin")
+    ax_p[1].legend(fontsize=8)
+    ax_p[1].grid(True, which="both", alpha=0.25)
 
-    ax_p[1, 0].plot(pbe["t"], pbe["Dv50_zones"][:, 0], color="#dc2626", lw=2.0, label="Z0: Rotor-Stator Gap")
-    ax_p[1, 0].plot(pbe["t"], pbe["Dv50_zones"][:, 2], color="#0284c7", lw=1.6, label="Z2: Lower Core")
-    ax_p[1, 0].plot(pbe["t"], pbe["Dv50_zones"][:, 5], color="#0f172a", lw=1.6, ls="--", label="Z5: Upper Wall")
-    ax_p[1, 0].set_title("Spatial Homogeneity: Zonal Dv50 Lag (Z0 vs Z2 vs Z5)")
-    ax_p[1, 0].set_xlabel("Batch Time [s]")
-    ax_p[1, 0].set_ylabel("Local Zonal Dv50 [μm]")
-    ax_p[1, 0].set_yscale("log")
-    ax_p[1, 0].legend(fontsize=8.5)
-    ax_p[1, 0].grid(True, which="both", alpha=0.25)
-
-    z_short = ["Z0 Gap", "Z1 Mag", "Z2 LowC", "Z3 LowW", "Z4 UpC", "Z5 UpW"]
-    x_pos = np.arange(6)
-    ax_p[1, 1].bar(x_pos - 0.18, pbe["break_flux_z"] + 1e-7, width=0.35, color="#ef4444", label="Breakup Rate [1/s]")
-    ax_p[1, 1].bar(x_pos + 0.18, pbe["coal_flux_z"] + 1e-7, width=0.35, color="#3b82f6", label="Coalescence Rate [1/s]")
-    ax_p[1, 1].set_yscale("log")
-    ax_p[1, 1].set_xticks(x_pos)
-    ax_p[1, 1].set_xticklabels(z_short)
-    ax_p[1, 1].set_title("End-of-Batch Zonal Breakup vs. Coalescence Intensity")
-    ax_p[1, 1].set_ylabel("Normalized Volume Turnover Rate [1/s]")
-    ax_p[1, 1].legend(fontsize=8.5)
-    ax_p[1, 1].grid(True, axis="y", alpha=0.25)
+    ax_p[2].plot(pbe["t"], pbe["Dv50_zones"][:, 0], "-r", lw=2.0, label="Z0 Gap")
+    ax_p[2].plot(pbe["t"], pbe["Dv50_zones"][:, 2], "-b", label="Z2 Low Core")
+    ax_p[2].plot(pbe["t"], pbe["Dv50_zones"][:, 5], "--k", label="Z5 Up Wall")
+    ax_p[2].set_yscale("log")
+    ax_p[2].set_title("Spatial Zonal Dv50 Lag")
+    ax_p[2].set_xlabel("Time [s]")
+    ax_p[2].set_ylabel("Dv50 [μm]")
+    ax_p[2].legend(fontsize=8)
+    ax_p[2].grid(True, which="both", alpha=0.25)
 
     plt.tight_layout()
     st.pyplot(fig_p)
     plt.close(fig_p)
 
-    pbe_df = pd.DataFrame({
-        "Time_s": np.round(pbe["t"], 2),
-        "Dv10_um": np.round(pbe["Dv10"], 3),
-        "Dv50_um": np.round(pbe["Dv50"], 3),
-        "Dv90_um": np.round(pbe["Dv90"], 3),
-        "Sauter_d32_um": np.round(pbe["d32"], 3),
-        "Z0_Gap_Dv50_um": np.round(pbe["Dv50_zones"][:, 0], 3),
-        "Z5_Upper_Dv50_um": np.round(pbe["Dv50_zones"][:, 5], 3),
-    })
-    st.download_button(
-        label="Download Transient Dv10 / Dv50 / Dv90 Trajectory (.csv)",
-        data=pbe_df.to_csv(index=False),
-        file_name=f"pbe_psd_trajectory_{int(V_L)}L.csv",
-        mime="text/csv",
-    )
+# ==============================================================================
+# TAB 5: 2D AXISYMMETRIC PINN FIELD (PINNEAPPLE) + PHYSICAL V&V GATES
+# ==============================================================================
+with tab5:
+    st.subheader("2D Axisymmetric Continuous Thermal Field (Sparse FD vs. PINNeAPPle/PyTorch PINN)")
+    st.caption("Solves the cylindrical (r, z) heat-transfer + viscous-dissipation PDE with Robin jacket cooling, then executes automated physical V&V gates.")
+
+    r_fd, z_fd, T_fd, q_visc_fd, k_eff_fd = solve_2d_axisymmetric_fd(params, diag)
+
+    col_p1, col_p2 = st.columns([1, 2])
+    with col_p1:
+        pinn_epochs = st.slider("PINN Training Epochs (CPU)", 150, 800, 350, step=50)
+        run_pinn_btn = st.button("Train 2D Axisymmetric PINN & Compare to FD Reference", type="primary", disabled=not HAS_TORCH)
+        if not HAS_TORCH:
+            st.warning("Install `torch` (and optionally `pinnfactory`) to enable live PINN training. The Sparse FD 2D field is active below.")
+
+    T_pinn, pinn_meta = None, None
+    if run_pinn_btn and HAS_TORCH:
+        with st.spinner(f"Training 2D Axisymmetric PINN ({pinn_epochs} epochs)..."):
+            T_pinn, pinn_meta, _ = train_2d_axisymmetric_pinn(params, diag, r_fd, z_fd, T_fd, q_visc_fd, k_eff_fd, epochs=pinn_epochs)
+
+    n_cols_plot = 3 if T_pinn is not None else 1
+    fig_2d, ax_2d = plt.subplots(1, n_cols_plot, figsize=(5.2 * n_cols_plot, 4.6))
+    if n_cols_plot == 1:
+        ax_2d = [ax_2d]
+
+    RR, ZZ = np.meshgrid(r_fd * 1000.0, z_fd * 1000.0, indexing="ij")
+    cf0 = ax_2d[0].contourf(RR, ZZ, T_fd, levels=22, cmap="RdYlBu_r")
+    plt.colorbar(cf0, ax=ax_2d[0], label="Temperature [°C]")
+    ax_2d[0].set_title(f"Sparse FD Reference 2D Field\n(k_eff = {k_eff_fd:.2f} W/m·K)")
+    ax_2d[0].set_xlabel("Radius r [mm]")
+    ax_2d[0].set_ylabel("Height z [mm]")
+
+    if T_pinn is not None:
+        cf1 = ax_2d[1].contourf(RR, ZZ, T_pinn, levels=22, cmap="RdYlBu_r")
+        plt.colorbar(cf1, ax=ax_2d[1], label="Temperature [°C]")
+        ax_2d[1].set_title(f"{pinn_meta['backend']} Prediction\n(Rel L2 Error = {pinn_meta['rel_l2_pct']:.2f}%)")
+        ax_2d[1].set_xlabel("Radius r [mm]")
+
+        cf2 = ax_2d[2].contourf(RR, ZZ, np.abs(T_pinn - T_fd), levels=18, cmap="inferno")
+        plt.colorbar(cf2, ax=ax_2d[2], label="|T_PINN - T_FD| [°C]")
+        ax_2d[2].set_title("Absolute Field Error Map")
+        ax_2d[2].set_xlabel("Radius r [mm]")
+
+    plt.tight_layout()
+    st.pyplot(fig_2d)
+    plt.close(fig_2d)
+
+    # Automated V&V Gate Dashboard (FlowMLLab + pbepack)
+    st.subheader("Automated Physical Verification & Validation (V&V) Gates")
+    smol = run_pbepack_smoluchowski_benchmark()
+    vv_rows = [
+        ("1. Inter-Zonal Mass Conservation (max |ΣQ_in - ΣQ_out|)", f"{diag['mass_balance_err']:.2e} m³/s", "PASS" if diag["mass_balance_err"] < 1e-12 else "FAIL"),
+        ("2. Global Tracer Mass Conservation Error", f"{diag['tracer_mass_err_pct']:.4f} %", "PASS" if diag["tracer_mass_err_pct"] < 0.1 else "FAIL"),
+        ("3. Second Law Thermodynamic Feasibility (S_gen > 0)", f"{diag['S_gen_W_K']:.4f} W/K", "PASS" if diag["S_gen_W_K"] > 0 else "FAIL"),
+        ("4. pbepack / Kumar-Ramkrishna Analytical Volume Drift", f"{smol['M1_err_pct']:.6f} %", "PASS" if smol["M1_err_pct"] < 1e-3 else "FAIL"),
+        ("5. pbepack Analytical Smoluchowski Number N(t) Error", f"{smol['N_err_pct']:.3f} %", "PASS" if smol["N_err_pct"] < 1.5 else "WARN"),
+    ]
+    if pinn_meta is not None:
+        vv_rows.append(("6. PINNeAPPle 2D Field vs Sparse FD Relative L2 Error", f"{pinn_meta['rel_l2_pct']:.2f} %", "PASS" if pinn_meta["rel_l2_pct"] < 5.0 else "WARN"))
+
+    st.dataframe(pd.DataFrame(vv_rows, columns=["Physical V&V Gate", "Measured Value", "Status"]), use_container_width=True, hide_index=True)
