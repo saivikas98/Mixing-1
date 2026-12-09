@@ -16,6 +16,7 @@ import streamlit.components.v1 as components
 
 from ns_2d_cfd import solve_2d_navier_stokes_cfd
 from model_documentation import render_documentation_tab
+from verification_tests import render_verification_tab
 
 # --- Optional External GitHub Backends (Graceful Degradation) ---
 try:
@@ -55,6 +56,17 @@ def show_df(df: pd.DataFrame, container=None):
         target.dataframe(df, width="stretch", hide_index=True)
     else:
         target.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def safe_contour_levels(arr: np.ndarray, n_levels: int = 22, vmin: float = None, vmax: float = None) -> np.ndarray:
+    """Prevents Matplotlib contourf errors on constant or all-zero fields (e.g., Laminar nu_t=0 or 0 RPM)."""
+    lo = float(np.nanmin(arr)) if vmin is None else float(vmin)
+    hi = float(np.nanmax(arr)) if vmax is None else float(vmax)
+    if not np.isfinite(lo) or not np.isfinite(hi):
+        lo, hi = 0.0, 1.0
+    if abs(hi - lo) < 1e-9:
+        hi = lo + 1e-3
+    return np.linspace(lo, hi, n_levels + 1)
 
 
 # ==============================================================================
@@ -659,7 +671,10 @@ def run_cached_dae(p_dict: dict, t_end_s: float):
         cv.append(ak["cavitation_margin_kPa"])
         mg.append(ak["mu"][0] * 1000.0)
         mb.append(float(np.mean(ak["mu"][1:])) * 1000.0)
-    return sol.t, sol.y, t_sub, np.array(mg), np.array(mb), np.array(sg), np.array(cv), diag, m
+
+    # Strip sparse matrix before caching to minimize pickle overhead
+    m_cache = {k: v for k, v in m.items() if k != "jac_sparsity"}
+    return sol.t, sol.y, t_sub, np.array(mg), np.array(mb), np.array(sg), np.array(cv), diag, m_cache
 
 
 @st.cache_data(show_spinner=False)
@@ -892,6 +907,10 @@ def run_flowmllab_gp_scaleup(p_scale, targets, mag_b, rs_b, weights, constraints
         if progress_cb:
             progress_cb((k + 1) / (n_lhs + 2))
 
+    # Empty-record safety guard on extreme inputs
+    if len(records) == 0:
+        records = [evaluate_setpoint_fast(p_scale, 0.5 * sum(mag_b), 0.5 * sum(rs_b))]
+
     mg, rg = np.linspace(*mag_b, 30), np.linspace(*rs_b, 30)
     M, R = np.meshgrid(mg, rg)
     X_dense = np.column_stack([M.ravel(), R.ravel()])
@@ -915,7 +934,11 @@ def run_flowmllab_gp_scaleup(p_scale, targets, mag_b, rs_b, weights, constraints
     else:
         from scipy.interpolate import griddata
         for k in kpis:
-            maps[k] = griddata(X_tr, np.array([r[k] for r in records]), (M, R), method="nearest")
+            y_vals = np.array([r[k] for r in records])
+            if len(records) == 1:
+                maps[k] = np.full(M.shape, float(y_vals[0]))
+            else:
+                maps[k] = griddata(X_tr, y_vals, (M, R), method="nearest")
             maps[f"{k}_std"] = np.zeros_like(M)
 
     maps["loss"] = (
@@ -1151,7 +1174,13 @@ def solve_2d_axisymmetric_fd(p: VisiMixExtendedParams, diag: dict, nr: int = 24,
     g_rs = np.exp(-((RR - 0.48 * R) ** 2) / (2 * sr**2) - ((ZZ - 0.08 * H) ** 2) / (2 * sz**2))
     g_mg = np.exp(-((RR - 0.25 * R) ** 2) / (2 * sr**2) - ((ZZ - 0.08 * H) ** 2) / (2 * sz**2))
     dV = 2.0 * np.pi * np.maximum(RR, 0.25 * dr) * dr * dz
-    q_v = diag["P_rs_W"] * g_rs / max(np.sum(g_rs * dV), 1e-9) + diag["P_mag_W"] * g_mg / max(np.sum(g_mg * dV), 1e-9)
+
+    # Exact interior power normalization (zero boundary leakage)
+    q_v = np.zeros((nr, nz))
+    q_v[1:-1, 1:-1] = (
+        diag["P_rs_W"] * g_rs[1:-1, 1:-1] / max(float(np.sum(g_rs[1:-1, 1:-1] * dV[1:-1, 1:-1])), 1e-9)
+        + diag["P_mag_W"] * g_mg[1:-1, 1:-1] / max(float(np.sum(g_mg[1:-1, 1:-1] * dV[1:-1, 1:-1])), 1e-9)
+    )
 
     U_w, TjC = diag["U_avg"], p.T_j_in - 273.15
     A, b = lil_matrix((nr * nz, nr * nz)), np.zeros(nr * nz)
@@ -1257,7 +1286,7 @@ def format_text_report(p: VisiMixExtendedParams, d: dict, m: dict, t_end: float)
     dlvo = d["dlvo"]
     return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - VISIMIX, NAVIER-STOKES & SCIML REPORT (v4.1)",
+        "GMP DUAL BOTTOM-MOUNT MIXER - VISIMIX, NAVIER-STOKES & SCIML REPORT (v4.2)",
         "=" * 78,
         f"Mesh   : {m['N_comp']} compartments ({m['Nr']}r x {m['Nz']}z + Z0) | fluids={m['used_fluids']}",
         f"Vessel : {p.V_total*1000:.1f} L | T={p.T_tank:.2f} m | H={d['H_liq']:.2f} m | Baffles={p.n_baffles}",
@@ -1274,13 +1303,13 @@ def format_text_report(p: VisiMixExtendedParams, d: dict, m: dict, t_end: float)
 
 
 # ==============================================================================
-# 8. STREAMLIT USER INTERFACE (ALL 7 TABS)
+# 8. STREAMLIT USER INTERFACE (ALL 8 TABS)
 # ==============================================================================
 st.set_page_config(page_title="GMP Dual Mixer: Pseudo-CFD, 2D Navier-Stokes, VisiMix & PBE", layout="wide")
-st.title("GMP Dual Bottom-Mount Mixer: Pseudo-CFD & 2D Navier-Stokes (v4.1)")
+st.title("GMP Dual Bottom-Mount Mixer: Pseudo-CFD & 2D Navier-Stokes (v4.2)")
 st.caption(
     "High-Res N_r×N_z+1 Compartment DAE • Embedded 2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • "
-    "Rankine Vortex • VisiMix + DLVO • FlowMLLab GP-UQ • PBE • 2D PINN • Full White-Box Documentation"
+    "Rankine Vortex • VisiMix + DLVO • FlowMLLab GP-UQ • PBE • 2D PINN • White-Box Docs • 12-Test V&V Suite"
 )
 
 with st.sidebar:
@@ -1397,7 +1426,7 @@ c6.metric(
     delta_color="normal" if diag["cavitation_margin_kPa"] > 15 else "inverse",
 )
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "1. Live 2D Pseudo-CFD",
     "2. VisiMix + DLVO Report",
     "3. FlowMLLab GP-UQ Scale-Up",
@@ -1405,6 +1434,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "5. 2D PINN & V&V Gates",
     "6. 2D Navier-Stokes CFD vs Tab 1",
     "7. Formulas, Constants & Assumptions",
+    "8. Automated Bug & Physics Tests",
 ])
 
 # ==============================================================================
@@ -1420,7 +1450,7 @@ with tab1:
     T_cur_C = y_arr[0:N_comp, t_idx] - 273.15
     T_j_cur_C = float(y_arr[N_comp, t_idx] - 273.15)
     C_cur = y_arr[N_comp + 1 :, t_idx]
-    diag_cur = compute_visimix_diagnostics(t_arr[: max(t_idx + 1, 2)], y_arr[:, : max(t_idx + 1, 2)], params, mesh)
+    diag_cur = compute_visimix_diagnostics(t_arr[: t_idx + 1], y_arr[:, : t_idx + 1], params, mesh)
 
     f_map = {
         "Temperature": (T_cur_C[1:].reshape((n_r, n_z)), float(T_cur_C[0]), "°C", "RdYlBu_r"),
@@ -1579,7 +1609,8 @@ with tab3:
             M, R = np.meshgrid(mg, rg)
             opt = results[name]
             ax = ax_s[0, ci]
-            plt.colorbar(ax.contourf(M, R, np.log10(maps["loss"] + 1e-4), levels=16, cmap="viridis_r", alpha=0.85), ax=ax, label="log10(Loss)")
+            log_loss = np.log10(maps["loss"] + 1e-4)
+            plt.colorbar(ax.contourf(M, R, log_loss, levels=safe_contour_levels(log_loss, 16), cmap="viridis_r", alpha=0.85), ax=ax, label="log10(Loss)")
             if np.any(maps["feasible"] < 0.5):
                 ax.contourf(M, R, maps["feasible"], levels=[-0.1, 0.5], colors="none", hatches=["///"], alpha=0.0)
             ax.scatter(opt["X_lhs"][:, 0], opt["X_lhs"][:, 1], c="white", s=20, alpha=0.75)
@@ -1589,7 +1620,8 @@ with tab3:
             ax.set_ylabel("R-S [RPM]")
 
             axu = ax_s[1, ci]
-            plt.colorbar(axu.contourf(M, R, 2.0 * maps["t_95_std"], levels=16, cmap="magma"), ax=axu, label="±2σ UQ in t₉₅ [s]")
+            uq_map = 2.0 * maps["t_95_std"]
+            plt.colorbar(axu.contourf(M, R, uq_map, levels=safe_contour_levels(uq_map, 16), cmap="magma"), ax=axu, label="±2σ UQ in t₉₅ [s]")
             axu.scatter(opt["X_lhs"][:, 0], opt["X_lhs"][:, 1], c="cyan", s=18, alpha=0.8)
             axu.set_title(f"{name} Epistemic Uncertainty Map")
             axu.set_xlabel("Mag [RPM]")
@@ -1685,15 +1717,16 @@ with tab5:
     if ncols == 1:
         ax_2d = [ax_2d]
     RR2, ZZ2 = np.meshgrid(r_fd * 1000.0, z_fd * 1000.0, indexing="ij")
-    plt.colorbar(ax_2d[0].contourf(RR2, ZZ2, T_fd, levels=22, cmap="RdYlBu_r"), ax=ax_2d[0], label="°C")
+    plt.colorbar(ax_2d[0].contourf(RR2, ZZ2, T_fd, levels=safe_contour_levels(T_fd, 22), cmap="RdYlBu_r"), ax=ax_2d[0], label="°C")
     ax_2d[0].set_title(f"Sparse FD Reference (k_eff={k_eff_fd:.2f})")
     ax_2d[0].set_xlabel("r [mm]")
     ax_2d[0].set_ylabel("z [mm]")
     if T_pinn is not None:
-        plt.colorbar(ax_2d[1].contourf(RR2, ZZ2, T_pinn, levels=22, cmap="RdYlBu_r"), ax=ax_2d[1], label="°C")
+        plt.colorbar(ax_2d[1].contourf(RR2, ZZ2, T_pinn, levels=safe_contour_levels(T_pinn, 22), cmap="RdYlBu_r"), ax=ax_2d[1], label="°C")
         ax_2d[1].set_title(f"{pinn_meta['backend']} (L2={pinn_meta['rel_l2_pct']:.2f}%)")
         ax_2d[1].set_xlabel("r [mm]")
-        plt.colorbar(ax_2d[2].contourf(RR2, ZZ2, np.abs(T_pinn - T_fd), levels=18, cmap="inferno"), ax=ax_2d[2], label="|Err| °C")
+        err_2d = np.abs(T_pinn - T_fd)
+        plt.colorbar(ax_2d[2].contourf(RR2, ZZ2, err_2d, levels=safe_contour_levels(err_2d, 18), cmap="inferno"), ax=ax_2d[2], label="|Err| °C")
         ax_2d[2].set_title("Absolute Field Error")
         ax_2d[2].set_xlabel("r [mm]")
     plt.tight_layout()
@@ -1735,7 +1768,11 @@ with tab6:
     with st.spinner(f"Solving 2D Axisymmetric Navier-Stokes ({ns_mode})..."):
         ns = run_cached_ns_cfd(dataclasses.asdict(params), diag_scalars, t1_T, float(t_end_s), T_j_avg_C, ns_mode, ns_iters)
 
-    st.info(f"**Active NS Closure:** {ns['active_regime']}  |  **Iterations:** {len(ns['res_hist'])}  |  **Vel Residual:** {ns['res_hist'][-1]:.2e}  |  **max |∇·u|:** {ns['max_div']:.2e} s⁻¹")
+    st.info(
+        f"**Active NS Closure:** {ns['active_regime']}  |  **Iterations:** {len(ns['res_hist'])}  |  "
+        f"**Vel Residual:** {ns['res_hist'][-1]:.2e}  |  **max |∇·u|:** {ns['max_div']:.2e} s⁻¹  |  "
+        f"**1st-Law Power Err:** {ns.get('power_err_pct', 0.0):.2e}%"
+    )
 
     t1_v, t1_g = diag["v_mag_2d"], diag["gamma_zones"][1:].reshape((n_r, n_z))
     t1_eps = np.log10(np.maximum(diag["eps_zones"][1:].reshape((n_r, n_z)), 1e-6))
@@ -1766,7 +1803,7 @@ with tab6:
 
     if is_ns_only:
         fig_cmp, ax_o = plt.subplots(figsize=(6.8, 5.2))
-        im_o = ax_o.contourf(RR_m, ZZ_m, M_ns, levels=22, cmap=cm_c)
+        im_o = ax_o.contourf(RR_m, ZZ_m, M_ns, levels=safe_contour_levels(M_ns, 22), cmap=cm_c)
         ax_o.quiver(RR_m[::sr, ::sz], ZZ_m[::sr, ::sz], vr_ns_m[::sr, ::sz], vz_ns_m[::sr, ::sz], color="white", alpha=0.8)
         ax_o.plot(r_v_mm, np.maximum(z_v_mm, 0.0), color="cyan", lw=2.2, ls="--", label=f"NS Vortex (Hv={ns['H_v_ns_mm']:.0f} mm)")
         ax_o.set_ylim(0, y_top_lim)
@@ -1777,11 +1814,10 @@ with tab6:
         ax_o.legend(loc="upper center", fontsize=8)
     else:
         vmin_s, vmax_s = float(min(np.min(M_t1), np.min(M_ns))), float(max(np.max(M_t1), np.max(M_ns)))
-        if abs(vmax_s - vmin_s) < 1e-6:
-            vmax_s = vmin_s + 1e-3
+        sh_levels = safe_contour_levels(M_ns, 22, vmin_s, vmax_s)
         fig_cmp, ax_c = plt.subplots(1, 3, figsize=(15.5, 5.4))
 
-        im0 = ax_c[0].contourf(RR_m, ZZ_m, M_t1, levels=22, cmap=cm_c, vmin=vmin_s, vmax=vmax_s)
+        im0 = ax_c[0].contourf(RR_m, ZZ_m, M_t1, levels=sh_levels, cmap=cm_c)
         ax_c[0].quiver(RR_m[::sr, ::sz], ZZ_m[::sr, ::sz], vr_t1_m[::sr, ::sz], vz_t1_m[::sr, ::sz], color="white", alpha=0.8)
         ax_c[0].set_ylim(0, y_top_lim)
         plt.colorbar(im0, ax=ax_c[0], label=unit_c)
@@ -1789,7 +1825,7 @@ with tab6:
         ax_c[0].set_xlabel("r [mm]")
         ax_c[0].set_ylabel("z [mm]")
 
-        im1 = ax_c[1].contourf(RR_m, ZZ_m, M_ns, levels=22, cmap=cm_c, vmin=vmin_s, vmax=vmax_s)
+        im1 = ax_c[1].contourf(RR_m, ZZ_m, M_ns, levels=sh_levels, cmap=cm_c)
         ax_c[1].quiver(RR_m[::sr, ::sz], ZZ_m[::sr, ::sz], vr_ns_m[::sr, ::sz], vz_ns_m[::sr, ::sz], color="white", alpha=0.8)
         ax_c[1].plot(r_v_mm, np.maximum(z_v_mm, 0.0), color="cyan", lw=2.2, ls="--", label=f"NS Vortex (Hv={ns['H_v_ns_mm']:.0f} mm)")
         ax_c[1].set_ylim(0, y_top_lim)
@@ -1800,7 +1836,7 @@ with tab6:
 
         M_diff = M_ns - M_t1
         d_abs = max(float(np.max(np.abs(M_diff))), 1e-4)
-        im2 = ax_c[2].contourf(RR_m, ZZ_m, M_diff, levels=22, cmap="coolwarm", vmin=-d_abs, vmax=d_abs)
+        im2 = ax_c[2].contourf(RR_m, ZZ_m, M_diff, levels=safe_contour_levels(M_diff, 22, -d_abs, d_abs), cmap="coolwarm")
         ax_c[2].set_ylim(0, y_top_lim)
         plt.colorbar(im2, ax=ax_c[2], label=f"NS − Tab 1 [{unit_c}]")
         rel_l2 = float(np.linalg.norm(f_ns - f_t1) / max(np.linalg.norm(f_ns), 1e-6)) * 100.0
@@ -1861,4 +1897,23 @@ with tab7:
         ns=ns,
         t1_T=t1_T,
         ns_mode=ns_mode,
+    )
+
+# ==============================================================================
+# TAB 8: AUTOMATED 12-TEST BUG, EDGE-CASE & PHYSICS VERIFICATION SUITE
+# ==============================================================================
+with tab8:
+    render_verification_tab(
+        {
+            "ParamsCls": VisiMixExtendedParams,
+            "build_mesh": build_compartment_mesh,
+            "solve_alg": solve_algebraic_state,
+            "integrate_dae": integrate_dae_safe,
+            "compute_diag": compute_visimix_diagnostics,
+            "app_visc": apparent_viscosity_vec,
+            "run_pbe": run_cached_pbe,
+            "run_smol": run_pbepack_smoluchowski_benchmark,
+            "solve_fd": solve_2d_axisymmetric_fd,
+        },
+        show_df,
     )
