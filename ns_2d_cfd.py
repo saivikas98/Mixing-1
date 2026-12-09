@@ -36,12 +36,7 @@ def _solve_implicit_cyl_transport(
     top_neumann: bool,
     bnd_vals: np.ndarray,
 ) -> np.ndarray:
-    """
-    Vectorized implicit upwind M-matrix step for cylindrical azimuthal transport:
-      (phi - phi_old)/dt + ur*dphi/dr + uz*dphi/dz
-        - (1/r)*d/dr(r*nu*dphi/dr) - d/dz(nu*dphi/dz) + (nu/r^2 + extra_diag)*phi = rhs_source
-    Strictly diagonally dominant -> unconditionally stable across Laminar & Turbulent Re.
-    """
+    """Implicit upwind M-matrix step for cylindrical azimuthal transport (unconditionally stable)."""
     nx, nz = phi_old.shape
     ii, jj = np.meshgrid(np.arange(1, nx - 1), np.arange(1, nz - 1), indexing="ij")
     k_int = (ii * nz + jj).ravel()
@@ -125,11 +120,7 @@ def _solve_ns_energy_transient(
     t_end_s: float,
     n_steps: int = 16,
 ) -> np.ndarray:
-    """
-    Transient implicit Backward-Euler 2D axisymmetric energy solver from t = 0 to t = t_end_s
-    with Robin jacket cooling on bottom dish & outer wall, adiabatic top & symmetry axis.
-    Matches Tab 1's exact finite-time batch horizon.
-    """
+    """Transient implicit Backward-Euler 2D axisymmetric energy solver from t = 0 to t_end_s."""
     nx, nz = ur.shape
     dt_T = max(float(t_end_s) / n_steps, 0.5)
     rcp = rho * cp
@@ -151,7 +142,6 @@ def _solve_ns_energy_transient(
     a_zm = k_zm / (dz**2) + rcp * np.maximum(u_z, 0.0) / dz
     a_p = (rcp / dt_T) + a_rp + a_rm + a_zp + a_zm
 
-    # Disjoint boundary sets
     k_bot = np.arange(nx) * nz
     k_eff_bot = k_eff[:, 0]
     k_wall = (nx - 1) * nz + np.arange(1, nz)
@@ -225,25 +215,23 @@ def solve_2d_navier_stokes_cfd(
 
     psi_lu = _build_psi_lu(r, dr, dz, nx, nz)
 
-    # --- Physical Impeller Momentum Forcing ---
+    # Physical Impeller Momentum Forcing
     z_imp = 0.10 * H
     r_imp_max = max(0.55 * p.D_mag, 0.30 * R)
     sig_r_imp = max(0.18 * R, dr)
     sig_z_imp = max(0.10 * H, dz)
 
-    # 1. Azimuthal torque source S_theta [m/s^2] matching shaft torque
     g_swirl = np.exp(-((ZZ - z_imp) / sig_z_imp) ** 2) * np.exp(-((RR - 0.5 * r_imp_max) / sig_r_imp) ** 2)
     g_swirl[0, :] = 0.0
     g_swirl[-1, :] = 0.0
     g_swirl[:, 0] = 0.0
     M_drive = diag_scalars["M_mag_Nm"] + 0.30 * diag_scalars["M_rs_Nm"]
     S_theta_imp = (
-        (M_drive / max(float(np.sum(p.rho * RR * g_swirl * dV_cyl)), 1e-9)) * g_swirl
+        (M_drive / max(float(np.sum(p.rho * RR[1:-1, 1:-1] * g_swirl[1:-1, 1:-1] * dV_cyl[1:-1, 1:-1])), 1e-9)) * g_swirl
         if M_drive > 1e-9
         else np.zeros((nx, nz))
     )
 
-    # 2. Monotonic bottom-discharge radial jet f_r(r, z) -> negative df_r/dz in bulk (grid-independent)
     Q_mag_est = diag_scalars["v_jet_mag"] * (np.pi * p.D_mag * p.blade_width_mag)
     Q_rs_est = diag_scalars["v_jet_rs"] * (np.pi * p.D_rs * p.h_stator * p.stator_open_frac)
     F_rad_total = p.rho * (Q_mag_est * diag_scalars["v_jet_mag"] + 0.40 * Q_rs_est * diag_scalars["v_jet_rs"])
@@ -251,7 +239,7 @@ def solve_2d_navier_stokes_cfd(
     g_rad[0, :] = 0.0
     g_rad[-1, :] = 0.0
     f_r_imp = (
-        (F_rad_total / max(float(np.sum(p.rho * g_rad * dV_cyl)), 1e-9)) * g_rad
+        (F_rad_total / max(float(np.sum(p.rho * g_rad[1:-1, 1:-1] * dV_cyl[1:-1, 1:-1])), 1e-9)) * g_rad
         if F_rad_total > 1e-9
         else np.zeros((nx, nz))
     )
@@ -259,12 +247,10 @@ def solve_2d_navier_stokes_cfd(
     S_omega_imp[:, 0] = 0.0
     S_omega_imp[:, -1] = 0.0
 
-    # Baffle annular drag + off-center swirl damping [1/m]
     W_b = p.baffle_width_ratio * p.T_tank
     C_baff_field = np.where(RR >= (R - max(W_b, dr)), (p.n_baffles * 1.8) / (4.0 * np.pi * r_safe), 0.0)
     C_off_field = (0.008 * (p.off_center_ratio / 0.15) / max(R, 1e-3)) if p.off_center_ratio > 0 else 0.0
 
-    # Van Driest damped Prandtl mixing length l_mix(r, z)
     d_wall = np.minimum(R - RR, ZZ)
     l_mix = np.minimum(0.41 * np.maximum(d_wall, 0.0), 0.085 * p.T_tank)
     C_smag = 0.22
@@ -285,7 +271,6 @@ def solve_2d_navier_stokes_cfd(
         else:
             active_regime = f"Auto: Fully Turbulent RANS (Re = {Re_eff_sys:.0f}, f_turb = {f_turb:.2f})"
 
-    # Initialize fields (seed T_K from Tab 1's 2D thermal field for realistic wall-cooling viscosity)
     psi = np.zeros((nx, nz))
     omega = np.zeros((nx, nz))
     v_th = np.zeros((nx, nz))
@@ -333,7 +318,6 @@ def solve_2d_navier_stokes_cfd(
         u_max = max(float(np.max(np.hypot(ur, uz))), 0.15)
         dt = float(np.clip(0.35 * min(dr, dz) / u_max, 0.005, 0.08))
 
-        # Swirl momentum step
         extra_vth = np.maximum(ur / r_safe, 0.0) + (C_baff_field + C_off_field) * np.abs(v_th)
         rhs_vth = S_theta_imp + np.maximum(-ur / r_safe, 0.0) * v_th
         v_th_new = np.clip(
@@ -344,7 +328,6 @@ def solve_2d_navier_stokes_cfd(
             v_cap,
         )
 
-        # Azimuthal vorticity step with Thom's no-slip wall BCs
         centrif_src = np.gradient(v_th_new**2, dz, axis=1) / r_safe
         extra_om = np.maximum(-ur / r_safe, 0.0)
         rhs_om = S_omega_imp + centrif_src + np.maximum(ur / r_safe, 0.0) * omega
@@ -360,7 +343,6 @@ def solve_2d_navier_stokes_cfd(
             omega, ur, uz, nu_eff, r, dr, dz, dt, rhs_om, extra_om, False, om_bnd
         )
 
-        # Streamfunction Poisson solve
         rhs_psi = np.zeros((nx, nz))
         rhs_psi[1:-1, 1:-1] = r[1:-1, None] * om_new[1:-1, 1:-1]
         psi_new = psi_lu.solve(rhs_psi.ravel()).reshape((nx, nz))
@@ -369,7 +351,6 @@ def solve_2d_navier_stokes_cfd(
         psi = 0.65 * psi + 0.35 * psi_new
         v_th = 0.70 * v_th + 0.30 * v_th_new
 
-        # Recover divergence-free velocities with exact axis L'Hopital & free-surface stencils
         ur_new = np.zeros((nx, nz))
         uz_new = np.zeros((nx, nz))
         ur_new[1:-1, 1:-1] = -(psi[1:-1, 2:] - psi[1:-1, :-2]) / (2.0 * dz * r[1:-1, None])
@@ -384,34 +365,26 @@ def solve_2d_navier_stokes_cfd(
         if it >= 15 and (diff < 1e-4 or denom_u < 1e-9):
             break
 
-    # Final local dissipation & Transient 2D Energy Equation (matched to t_end_s)
-    P_tot = diag_scalars["P_tot_W"]
+    # Exact 1st-Law interior power normalization (zero boundary leakage)
+    P_tot = float(diag_scalars["P_tot_W"])
+    q_visc = np.zeros((nx, nz))
     if P_tot > 1e-6:
         q_raw = p.rho * nu_eff * (gamma_dot**2)
-        q_visc = q_raw * (P_tot / max(float(np.sum(q_raw * dV_cyl)), 1e-9))
-    else:
-        q_visc = np.zeros((nx, nz))
+        q_int_sum = float(np.sum(q_raw[1:-1, 1:-1] * dV_cyl[1:-1, 1:-1]))
+        if q_int_sum > 1e-12:
+            q_visc[1:-1, 1:-1] = q_raw[1:-1, 1:-1] * (P_tot / q_int_sum)
+        else:
+            q_visc[1:-1, 1:-1] = P_tot / max(float(np.sum(dV_cyl[1:-1, 1:-1])), 1e-9)
+    P_int_check = float(np.sum(q_visc[1:-1, 1:-1] * dV_cyl[1:-1, 1:-1]))
+    power_err_pct = abs(P_int_check - P_tot) / max(P_tot, 1e-9) * 100.0 if P_tot > 1e-6 else 0.0
     eps_ns = q_visc / p.rho
 
     k_eff = p.k_therm + p.rho * p.cp * (nu_t / 0.85)
     T_C = _solve_ns_energy_transient(
-        ur,
-        uz,
-        k_eff,
-        q_visc,
-        r,
-        dr,
-        dz,
-        p.rho,
-        p.cp,
-        diag_scalars["U_avg"],
-        p.T_init - 273.15,
-        T_j_avg_C,
-        t_end_s,
-        n_steps=16,
+        ur, uz, k_eff, q_visc, r, dr, dz, p.rho, p.cp,
+        diag_scalars["U_avg"], p.T_init - 273.15, T_j_avg_C, t_end_s, n_steps=16,
     )
 
-    # Free-surface vortex profile integrated from NS swirl: dh/dr = v_th^2 / (g*r)
     v_surf_r = v_th[:, -1]
     dh_dr = np.where(r > 1e-9, (v_surf_r**2) / (9.81 * np.maximum(r, 1e-9)), 0.0)
     h_prof = np.zeros(nx)
@@ -420,7 +393,6 @@ def solve_2d_navier_stokes_cfd(
     h_prof -= float(np.sum(h_prof * 2.0 * np.pi * r * dr) / max(np.pi * R**2, 1e-9))
     H_v_ns_mm = float((h_prof[-1] - h_prof[0]) * 1000.0)
 
-    # Exact (Nr x Nz) interior slice aligned 1-to-1 with Tab 1 compartments
     ur_c, uz_c, vth_c = ur[1:-1, 1:-1], uz[1:-1, 1:-1], v_th[1:-1, 1:-1]
     vmag_c = np.sqrt(ur_c**2 + uz_c**2 + vth_c**2)
 
@@ -428,32 +400,21 @@ def solve_2d_navier_stokes_cfd(
     w_bulk = w_bulk / np.sum(w_bulk)
     dead_pct_ns = float(np.sum(w_bulk[vmag_c < p.v_dead_crit]) * 100.0)
 
-    # Exact interior continuity check (safe even on minimum 2x3 mesh where nx=4)
     div_full = np.gradient(RR * ur, dr, axis=0) / r_safe + np.gradient(uz, dz, axis=1)
     div_check = div_full[2:-2, 2:-2] if (nx > 4 and nz > 4) else div_full[1:-1, 1:-1]
 
     return {
-        "r_int": r[1:-1],
-        "z_int": z[1:-1],
-        "r_full": r,
-        "z_full": z,
-        "ur": ur_c,
-        "uz": uz_c,
-        "v_theta": vth_c,
-        "v_mag": vmag_c,
-        "v_merid": np.sqrt(ur_c**2 + uz_c**2),
-        "psi": psi[1:-1, 1:-1],
-        "omega": omega[1:-1, 1:-1],
+        "r_int": r[1:-1], "z_int": z[1:-1], "r_full": r, "z_full": z,
+        "ur": ur_c, "uz": uz_c, "v_theta": vth_c,
+        "v_mag": vmag_c, "v_merid": np.sqrt(ur_c**2 + uz_c**2),
+        "psi": psi[1:-1, 1:-1], "omega": omega[1:-1, 1:-1],
         "gamma": gamma_dot[1:-1, 1:-1],
         "nu_ratio": (nu_t / np.maximum(nu_lam, 1e-9))[1:-1, 1:-1],
-        "eps": eps_ns[1:-1, 1:-1],
-        "T_C": T_C[1:-1, 1:-1],
-        "h_vortex_m": h_prof,
-        "H_v_ns_mm": H_v_ns_mm,
-        "dead_zone_pct": dead_pct_ns,
-        "active_regime": active_regime,
-        "f_turb": f_turb,
-        "res_hist": np.array(res_hist),
+        "eps": eps_ns[1:-1, 1:-1], "T_C": T_C[1:-1, 1:-1],
+        "h_vortex_m": h_prof, "H_v_ns_mm": H_v_ns_mm,
+        "dead_zone_pct": dead_pct_ns, "active_regime": active_regime,
+        "f_turb": f_turb, "res_hist": np.array(res_hist),
         "max_div": float(np.max(np.abs(div_check))),
+        "power_err_pct": power_err_pct,
         "w_bulk": w_bulk,
     }
