@@ -49,6 +49,61 @@ except ImportError:
     HAS_PINNFACTORY = False
 
 
+# ==============================================================================
+# GMP VESSEL PRESET LIBRARY (50, 100, 150, 200, 250, 300 L + 20 L & 1000 L)
+# ==============================================================================
+VESSEL_PRESETS = {
+    "50 L": {
+        "V_L": 50.0, "T_tank": 0.39, "D_mag": 0.090, "blade_w": 0.018,
+        "D_rs": 0.055, "h_stator": 0.025, "t_wall_mm": 3.0, "m_dot_j": 0.18,
+        "V_jacket": 0.008, "N_mag": 440, "N_rs": 4000,
+        "mag_b": (200, 700), "rs_b": (2000, 5000),
+    },
+    "100 L": {
+        "V_L": 100.0, "T_tank": 0.49, "D_mag": 0.110, "blade_w": 0.022,
+        "D_rs": 0.070, "h_stator": 0.030, "t_wall_mm": 3.5, "m_dot_j": 0.25,
+        "V_jacket": 0.014, "N_mag": 400, "N_rs": 3500,
+        "mag_b": (180, 650), "rs_b": (1800, 4600),
+    },
+    "150 L": {
+        "V_L": 150.0, "T_tank": 0.56, "D_mag": 0.125, "blade_w": 0.025,
+        "D_rs": 0.080, "h_stator": 0.032, "t_wall_mm": 4.0, "m_dot_j": 0.30,
+        "V_jacket": 0.020, "N_mag": 370, "N_rs": 3200,
+        "mag_b": (160, 600), "rs_b": (1600, 4400),
+    },
+    "200 L": {
+        "V_L": 200.0, "T_tank": 0.62, "D_mag": 0.140, "blade_w": 0.028,
+        "D_rs": 0.085, "h_stator": 0.035, "t_wall_mm": 4.0, "m_dot_j": 0.35,
+        "V_jacket": 0.025, "N_mag": 350, "N_rs": 3000,
+        "mag_b": (150, 550), "rs_b": (1500, 4200),
+    },
+    "250 L": {
+        "V_L": 250.0, "T_tank": 0.67, "D_mag": 0.150, "blade_w": 0.030,
+        "D_rs": 0.095, "h_stator": 0.038, "t_wall_mm": 4.5, "m_dot_j": 0.42,
+        "V_jacket": 0.030, "N_mag": 330, "N_rs": 2800,
+        "mag_b": (140, 520), "rs_b": (1400, 4000),
+    },
+    "300 L": {
+        "V_L": 300.0, "T_tank": 0.71, "D_mag": 0.160, "blade_w": 0.032,
+        "D_rs": 0.100, "h_stator": 0.040, "t_wall_mm": 4.5, "m_dot_j": 0.48,
+        "V_jacket": 0.036, "N_mag": 310, "N_rs": 2650,
+        "mag_b": (130, 500), "rs_b": (1300, 3800),
+    },
+    "20 L (Lab)": {
+        "V_L": 20.0, "T_tank": 0.29, "D_mag": 0.065, "blade_w": 0.015,
+        "D_rs": 0.045, "h_stator": 0.020, "t_wall_mm": 3.0, "m_dot_j": 0.12,
+        "V_jacket": 0.004, "N_mag": 500, "N_rs": 4500,
+        "mag_b": (250, 800), "rs_b": (2500, 5500),
+    },
+    "1000 L (Commercial)": {
+        "V_L": 1000.0, "T_tank": 1.06, "D_mag": 0.240, "blade_w": 0.048,
+        "D_rs": 0.140, "h_stator": 0.055, "t_wall_mm": 6.0, "m_dot_j": 0.90,
+        "V_jacket": 0.085, "N_mag": 220, "N_rs": 2000,
+        "mag_b": (100, 420), "rs_b": (1000, 3000),
+    },
+}
+
+
 def show_df(df: pd.DataFrame, container=None):
     """Streamlit 1.35 - 1.55+ compatible full-width dataframe renderer."""
     target = container if container is not None else st
@@ -672,7 +727,6 @@ def run_cached_dae(p_dict: dict, t_end_s: float):
         mg.append(ak["mu"][0] * 1000.0)
         mb.append(float(np.mean(ak["mu"][1:])) * 1000.0)
 
-    # Strip sparse matrix before caching to minimize pickle overhead
     m_cache = {k: v for k, v in m.items() if k != "jac_sparsity"}
     return sol.t, sol.y, t_sub, np.array(mg), np.array(mb), np.array(sg), np.array(cv), diag, m_cache
 
@@ -859,12 +913,32 @@ def render_highres_vessel_svg(
 # ==============================================================================
 # 5. FLOWMLLAB-STYLE GP-UQ MULTI-SCALE OPTIMIZER
 # ==============================================================================
-def get_vessel_scales(base: VisiMixExtendedParams, ref_mag_20: float, ref_rs_20: float, sw_nr: int, sw_nz: int) -> dict:
-    return {
-        "20L": replace(base, n_r=sw_nr, n_z=sw_nz, V_total=0.020, T_tank=0.29, D_mag=0.065, blade_width_mag=0.015, D_rs=0.045, delta_gap=0.0005, h_stator=0.020, t_wall=0.003, m_dot_j=0.12, V_jacket=0.004, N_mag_rpm=ref_mag_20, N_rs_rpm=ref_rs_20),
-        "200L": replace(base, n_r=sw_nr, n_z=sw_nz, V_total=0.200, T_tank=0.62, D_mag=0.140, blade_width_mag=0.028, D_rs=0.085, delta_gap=0.0005, h_stator=0.035, t_wall=0.004, m_dot_j=0.35, V_jacket=0.025),
-        "1000L": replace(base, n_r=sw_nr, n_z=sw_nz, V_total=1.000, T_tank=1.06, D_mag=0.240, blade_width_mag=0.048, D_rs=0.140, delta_gap=0.0005, h_stator=0.055, t_wall=0.006, m_dot_j=0.90, V_jacket=0.085),
-    }
+def build_scale_params(
+    base: VisiMixExtendedParams,
+    scale_name: str,
+    sw_nr: int,
+    sw_nz: int,
+    N_mag_override: float = None,
+    N_rs_override: float = None,
+) -> VisiMixExtendedParams:
+    sp = VESSEL_PRESETS[scale_name]
+    return replace(
+        base,
+        n_r=sw_nr,
+        n_z=sw_nz,
+        V_total=sp["V_L"] / 1000.0,
+        T_tank=sp["T_tank"],
+        D_mag=sp["D_mag"],
+        blade_width_mag=sp["blade_w"],
+        D_rs=sp["D_rs"],
+        delta_gap=0.0005,
+        h_stator=sp["h_stator"],
+        t_wall=sp["t_wall_mm"] / 1000.0,
+        m_dot_j=sp["m_dot_j"],
+        V_jacket=sp["V_jacket"],
+        N_mag_rpm=float(sp["N_mag"] if N_mag_override is None else N_mag_override),
+        N_rs_rpm=float(sp["N_rs"] if N_rs_override is None else N_rs_override),
+    )
 
 
 def evaluate_setpoint_fast(p_scale: VisiMixExtendedParams, N_mag_rpm: float, N_rs_rpm: float, t_h: float = 180.0) -> dict:
@@ -907,7 +981,6 @@ def run_flowmllab_gp_scaleup(p_scale, targets, mag_b, rs_b, weights, constraints
         if progress_cb:
             progress_cb((k + 1) / (n_lhs + 2))
 
-    # Empty-record safety guard on extreme inputs
     if len(records) == 0:
         records = [evaluate_setpoint_fast(p_scale, 0.5 * sum(mag_b), 0.5 * sum(rs_b))]
 
@@ -1175,7 +1248,6 @@ def solve_2d_axisymmetric_fd(p: VisiMixExtendedParams, diag: dict, nr: int = 24,
     g_mg = np.exp(-((RR - 0.25 * R) ** 2) / (2 * sr**2) - ((ZZ - 0.08 * H) ** 2) / (2 * sz**2))
     dV = 2.0 * np.pi * np.maximum(RR, 0.25 * dr) * dr * dz
 
-    # Exact interior power normalization (zero boundary leakage)
     q_v = np.zeros((nr, nz))
     q_v[1:-1, 1:-1] = (
         diag["P_rs_W"] * g_rs[1:-1, 1:-1] / max(float(np.sum(g_rs[1:-1, 1:-1] * dV[1:-1, 1:-1])), 1e-9)
@@ -1286,7 +1358,7 @@ def format_text_report(p: VisiMixExtendedParams, d: dict, m: dict, t_end: float)
     dlvo = d["dlvo"]
     return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - VISIMIX, NAVIER-STOKES & SCIML REPORT (v4.2)",
+        "GMP DUAL BOTTOM-MOUNT MIXER - VISIMIX, NAVIER-STOKES & SCIML REPORT (v4.3)",
         "=" * 78,
         f"Mesh   : {m['N_comp']} compartments ({m['Nr']}r x {m['Nz']}z + Z0) | fluids={m['used_fluids']}",
         f"Vessel : {p.V_total*1000:.1f} L | T={p.T_tank:.2f} m | H={d['H_liq']:.2f} m | Baffles={p.n_baffles}",
@@ -1306,11 +1378,28 @@ def format_text_report(p: VisiMixExtendedParams, d: dict, m: dict, t_end: float)
 # 8. STREAMLIT USER INTERFACE (ALL 8 TABS)
 # ==============================================================================
 st.set_page_config(page_title="GMP Dual Mixer: Pseudo-CFD, 2D Navier-Stokes, VisiMix & PBE", layout="wide")
-st.title("GMP Dual Bottom-Mount Mixer: Pseudo-CFD & 2D Navier-Stokes (v4.2)")
+st.title("GMP Dual Bottom-Mount Mixer: Pseudo-CFD & 2D Navier-Stokes (v4.3)")
 st.caption(
-    "High-Res N_r×N_z+1 Compartment DAE • Embedded 2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • "
+    "50–300 L GMP Presets • High-Res N_r×N_z+1 Compartment DAE • Embedded 2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • "
     "Rankine Vortex • VisiMix + DLVO • FlowMLLab GP-UQ • PBE • 2D PINN • White-Box Docs • 12-Test V&V Suite"
 )
+
+
+def _apply_vessel_preset():
+    spec = VESSEL_PRESETS[st.session_state["vessel_preset"]]
+    st.session_state["in_V_L"] = float(spec["V_L"])
+    st.session_state["in_T_tank"] = float(spec["T_tank"])
+    st.session_state["in_D_mag"] = float(spec["D_mag"])
+    st.session_state["in_D_rs"] = float(spec["D_rs"])
+    st.session_state["in_h_stator"] = float(spec["h_stator"])
+    st.session_state["in_m_dot_j"] = float(spec["m_dot_j"])
+    st.session_state["in_N_mag"] = int(spec["N_mag"])
+    st.session_state["in_N_rs"] = int(spec["N_rs"])
+
+
+if "vessel_preset" not in st.session_state:
+    st.session_state["vessel_preset"] = "200 L"
+    _apply_vessel_preset()
 
 with st.sidebar:
     st.header("Mesh Resolution (Compartments)")
@@ -1344,24 +1433,25 @@ with st.sidebar:
     b2.markdown("✅ `2D NS-CFD`")
     st.divider()
 
-    preset = st.selectbox("Vessel Scale Preset", ["200 L (Clinical)", "20 L (Lab)", "1000 L (Commercial)"])
-    p_def = {
-        "20 L (Lab)": (20.0, 0.29, 0.065, 0.045, 0.020, 3.0, 0.12, 500, 4500),
-        "200 L (Clinical)": (200.0, 0.62, 0.140, 0.085, 0.035, 4.0, 0.35, 350, 3000),
-        "1000 L (Commercial)": (1000.0, 1.06, 0.240, 0.140, 0.055, 6.0, 0.90, 220, 2000),
-    }[preset]
+    preset = st.selectbox(
+        "Vessel Scale Preset",
+        list(VESSEL_PRESETS.keys()),
+        key="vessel_preset",
+        on_change=_apply_vessel_preset,
+    )
+    active_spec = VESSEL_PRESETS[preset]
 
     with st.expander("1. Vessel & Dual Mixers", expanded=True):
-        V_L = st.slider("Batch Volume [L]", 5.0, 2000.0, p_def[0], step=5.0)
-        T_tank = st.slider("Tank Diameter T [m]", 0.20, 1.50, p_def[1], step=0.01)
+        V_L = st.slider("Batch Volume [L]", 5.0, 2000.0, step=5.0, key="in_V_L")
+        T_tank = st.slider("Tank Diameter T [m]", 0.20, 1.50, step=0.01, key="in_T_tank")
         n_baffles = st.slider("Wall Baffles [-]", 0, 4, 0, step=1)
         off_center = st.slider("Mag Offset (e/T)", 0.0, 0.25, 0.12, step=0.01)
-        N_mag_rpm = st.slider("Magnetic Mixer [RPM]", 0, 1000, p_def[7], step=10)
-        D_mag = st.slider("Mag Impeller Dia [m]", 0.04, 0.35, p_def[2], step=0.005)
-        N_rs_rpm = st.slider("Rotor-Stator [RPM]", 0, 6000, p_def[8], step=50)
-        D_rs = st.slider("Rotor Dia [m]", 0.03, 0.20, p_def[3], step=0.005)
+        N_mag_rpm = st.slider("Magnetic Mixer [RPM]", 0, 1000, step=10, key="in_N_mag")
+        D_mag = st.slider("Mag Impeller Dia [m]", 0.04, 0.35, step=0.005, key="in_D_mag")
+        N_rs_rpm = st.slider("Rotor-Stator [RPM]", 0, 6000, step=50, key="in_N_rs")
+        D_rs = st.slider("Rotor Dia [m]", 0.03, 0.20, step=0.005, key="in_D_rs")
         delta_gap_mm = st.slider("R-S Shear Gap [mm]", 0.20, 1.50, 0.50, step=0.05)
-        h_stator = st.slider("Stator Height [m]", 0.015, 0.080, p_def[4], step=0.005)
+        h_stator = st.slider("Stator Height [m]", 0.015, 0.080, step=0.001, key="in_h_stator")
 
     with st.expander("2. Fluid, Rheology & Thermal Control"):
         rho = st.number_input("Density [kg/m³]", 700.0, 1800.0, 1020.0, step=10.0)
@@ -1372,7 +1462,7 @@ with st.sidebar:
         E_a_kJ = st.slider("Activation Energy E_a [kJ/mol]", 0.0, 50.0, 18.0, step=1.0)
         T_init_C = st.slider("Initial Batch Temp [°C]", 5.0, 70.0, 25.0, step=1.0)
         T_j_in_C = st.slider("Jacket Coolant Inlet [°C]", 0.0, 60.0, 15.0, step=1.0)
-        m_dot_j = st.slider("Jacket Flow [kg/s]", 0.05, 2.00, p_def[6], step=0.05)
+        m_dot_j = st.slider("Jacket Flow [kg/s]", 0.05, 2.00, step=0.01, key="in_m_dot_j")
         h_jacket = st.slider("Jacket Film Coeff h_j [W/(m²·K)]", 500.0, 5000.0, 2200.0, step=100.0)
         P_head_bar = st.slider("Headspace Pressure [bar abs]", 0.20, 3.00, 1.01, step=0.05)
         t_end_s = st.slider("Simulation Horizon [s]", 60, 600, 240, step=30)
@@ -1390,12 +1480,14 @@ if D_mag >= 0.75 * T_tank or D_rs >= 0.50 * T_tank:
 
 params = VisiMixExtendedParams(
     n_r=n_r, n_z=n_z, V_total=V_L / 1000.0, T_tank=T_tank, P_headspace=P_head_bar * 1e5,
-    n_baffles=n_baffles, off_center_ratio=off_center, D_mag=D_mag, N_mag_rpm=float(N_mag_rpm),
+    n_baffles=n_baffles, off_center_ratio=off_center, blade_width_mag=active_spec["blade_w"],
+    D_mag=D_mag, N_mag_rpm=float(N_mag_rpm),
     D_rs=D_rs, delta_gap=delta_gap_mm / 1000.0, h_stator=h_stator, N_rs_rpm=float(N_rs_rpm),
     rho=rho, cp=cp, tau_y_ref=tau_y, K_ref=K_ref, n_flow=n_flow, E_a=E_a_kJ * 1000.0,
-    T_init=T_init_C + 273.15, T_j_in=T_j_in_C + 273.15, m_dot_j=m_dot_j, h_jacket=h_jacket,
-    t_wall=p_def[5] / 1000.0, sigma_int=sigma_mN / 1000.0, phi_disp=phi_disp,
-    mu_disp=mu_disp_cP / 1000.0, d_particle=d_part_um * 1e-6, w_solid_frac=w_solid_pct / 100.0, zeta_mV=zeta_mV,
+    T_init=T_init_C + 273.15, T_j_in=T_j_in_C + 273.15, m_dot_j=m_dot_j, V_jacket=active_spec["V_jacket"],
+    h_jacket=h_jacket, t_wall=active_spec["t_wall_mm"] / 1000.0,
+    sigma_int=sigma_mN / 1000.0, phi_disp=phi_disp, mu_disp=mu_disp_cP / 1000.0,
+    d_particle=d_part_um * 1e-6, w_solid_frac=w_solid_pct / 100.0, zeta_mV=zeta_mV,
 )
 
 with st.spinner(f"Solving sparse-Jacobian {n_r * n_z + 1}-compartment DAE..."):
@@ -1553,13 +1645,21 @@ with tab2:
     )
 
 # ==============================================================================
-# TAB 3: FLOWMLLAB GP-UQ MULTI-SCALE OPTIMIZER
+# TAB 3: FLOWMLLAB GP-UQ MULTI-SCALE OPTIMIZER (50–300 L + 20 L / 1000 L)
 # ==============================================================================
 with tab3:
-    st.subheader("FlowMLLab-Style GP-UQ Multi-Scale Optimizer (20 L → 200 L → 1000 L)")
+    st.subheader("FlowMLLab-Style GP-UQ Multi-Scale Optimizer (50 / 100 / 150 / 200 / 250 / 300 L)")
+    scale_opts = list(VESSEL_PRESETS.keys())
+
+    vs1, vs2, vs3 = st.columns(3)
+    ref_scale = vs1.selectbox("Reference Baseline Vessel", scale_opts, index=scale_opts.index("50 L"))
+    tgt_1 = vs2.selectbox("Target Scale 1", scale_opts, index=scale_opts.index("200 L"))
+    tgt_2 = vs3.selectbox("Target Scale 2", scale_opts, index=scale_opts.index("300 L"))
+
+    ref_sp = VESSEL_PRESETS[ref_scale]
     sc1, sc2, sc3 = st.columns(3)
-    ref_mag_20 = sc1.number_input("20 L Ref Mag Speed [RPM]", 100, 1000, 500, step=25)
-    ref_rs_20 = sc1.number_input("20 L Ref R-S Speed [RPM]", 1000, 6000, 4500, step=100)
+    ref_mag = sc1.number_input(f"{ref_scale} Ref Mag Speed [RPM]", 100, 1000, int(ref_sp["N_mag"]), step=25, key=f"ref_m_{ref_scale}")
+    ref_rs = sc1.number_input(f"{ref_scale} Ref R-S Speed [RPM]", 1000, 6000, int(ref_sp["N_rs"]), step=100, key=f"ref_r_{ref_scale}")
     n_lhs = sc1.slider("LHS DAE Samples / Scale", 10, 26, 14, step=2)
     w_t95 = sc2.slider("Weight: Match t₉₅", 0.0, 5.0, 1.0, step=0.5)
     w_dT = sc2.slider("Weight: Match ΔT_pass", 0.0, 5.0, 1.5, step=0.5)
@@ -1568,27 +1668,39 @@ with tab3:
     min_cav = sc3.number_input("Min Cavitation Margin [kPa]", 0.0, 100.0, 15.0, step=5.0)
     max_dT_b = sc3.number_input("Max 3-min Bulk ΔT [°C]", 1.0, 20.0, 5.0, step=1.0)
 
-    if st.button("Train GP-UQ Surrogates & Optimize 200 L / 1000 L", type="primary"):
+    if tgt_1 == tgt_2:
+        st.warning("Select two different vessels for Target Scale 1 and Target Scale 2 to compare side by side.")
+    elif st.button(f"Train GP-UQ Surrogates & Optimize {tgt_1} / {tgt_2}", type="primary"):
         sw_nr, sw_nz = (4, 6) if "4×6" in sweep_res else (6, 9)
-        scales = get_vessel_scales(params, float(ref_mag_20), float(ref_rs_20), sw_nr, sw_nz)
+        p_ref = build_scale_params(params, ref_scale, sw_nr, sw_nz, float(ref_mag), float(ref_rs))
+        p_t1 = build_scale_params(params, tgt_1, sw_nr, sw_nz)
+        p_t2 = build_scale_params(params, tgt_2, sw_nr, sw_nz)
+
         weights = {"t_95": w_t95, "dT_pass": w_dT, "eta_0": w_eta}
         constraints = {"min_cav_kPa": min_cav, "min_alpha_cav": 0.75, "max_dT_bulk": max_dT_b}
-        prog = st.progress(0.0, text="Evaluating 20 L Baseline...")
-        ref_20 = evaluate_setpoint_fast(scales["20L"], ref_mag_20, ref_rs_20)
-        targets = {"t_95": ref_20["t_95"], "dT_pass": ref_20["dT_pass"], "eta_0": ref_20["eta_0"]}
-        results, surr_store = {"20L": ref_20}, {}
+        prog = st.progress(0.0, text=f"Evaluating {ref_scale} Reference Baseline...")
+        ref_res = evaluate_setpoint_fast(p_ref, float(ref_mag), float(ref_rs))
+        targets = {"t_95": ref_res["t_95"], "dT_pass": ref_res["dT_pass"], "eta_0": ref_res["eta_0"]}
 
-        for idx_s, (name, (mb, rb)) in enumerate([("200L", ((150, 550), (1500, 4200))), ("1000L", ((100, 420), (1000, 3000)))]):
+        results = {ref_scale: ref_res}
+        surr_store = {}
+        for idx_s, (name, p_sc) in enumerate([(tgt_1, p_t1), (tgt_2, p_t2)]):
             bp = 0.05 + idx_s * 0.47
+            mb, rb = VESSEL_PRESETS[name]["mag_b"], VESSEL_PRESETS[name]["rs_b"]
             opt_res, mg, rg, maps = run_flowmllab_gp_scaleup(
-                scales[name], targets, mb, rb, weights, constraints, n_lhs=n_lhs,
+                p_sc, targets, mb, rb, weights, constraints, n_lhs=n_lhs,
                 progress_cb=lambda f, b=bp, nm=name: prog.progress(min(b + f * 0.46, 0.99), text=f"Training {nm} GP-UQ ({int(f * 100)}%)..."),
             )
             results[name], surr_store[name] = opt_res, (mg, rg, maps)
         prog.progress(1.0, text="Complete!")
 
         show_df(pd.DataFrame([
-            {"Metric": lbl, "20 L (Ref)": fmt.format(results["20L"][k]), "200 L (Opt)": fmt.format(results["200L"][k]), "1000 L (Opt)": fmt.format(results["1000L"][k])}
+            {
+                "Metric": lbl,
+                f"{ref_scale} (Ref)": fmt.format(results[ref_scale][k]),
+                f"{tgt_1} (Opt)": fmt.format(results[tgt_1][k]),
+                f"{tgt_2} (Opt)": fmt.format(results[tgt_2][k]),
+            }
             for lbl, k, fmt in [
                 ("Mag Speed [RPM]", "N_mag_rpm", "{:.0f}"), ("R-S Speed [RPM]", "N_rs_rpm", "{:.0f}"),
                 ("Exact DAE t₉₅ [s]", "t_95", "{:.2f}"), ("Shear-Gap ΔT_pass [°C]", "dT_pass", "+{:.2f}"),
@@ -1599,12 +1711,12 @@ with tab3:
         ]))
         st.info(
             f"**Surrogate Gate (Exact DAE Check):** "
-            f"200 L Err = **{results['200L']['gp_err_pct']:.2f}%** (±2σ={results['200L']['gp_2sigma_t95']:.2f} s) | "
-            f"1000 L Err = **{results['1000L']['gp_err_pct']:.2f}%** (±2σ={results['1000L']['gp_2sigma_t95']:.2f} s)"
+            f"{tgt_1} Err = **{results[tgt_1]['gp_err_pct']:.2f}%** (±2σ={results[tgt_1]['gp_2sigma_t95']:.2f} s) | "
+            f"{tgt_2} Err = **{results[tgt_2]['gp_err_pct']:.2f}%** (±2σ={results[tgt_2]['gp_2sigma_t95']:.2f} s)"
         )
 
         fig_s, ax_s = plt.subplots(2, 2, figsize=(13.5, 8.8))
-        for ci, name in enumerate(["200L", "1000L"]):
+        for ci, name in enumerate([tgt_1, tgt_2]):
             mg, rg, maps = surr_store[name]
             M, R = np.meshgrid(mg, rg)
             opt = results[name]
