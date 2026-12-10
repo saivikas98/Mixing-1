@@ -1,3 +1,4 @@
+import dataclasses
 import io
 import zipfile
 from typing import Any
@@ -10,7 +11,6 @@ from vessel_cad.presets import (
     get_mag_preset,
 )
 
-# Graceful import of CadQuery-dependent builder/exporter so CFD tabs still run if cadquery is absent
 try:
     from vessel_cad.builder import BuildResult, build_bottom_mixer_assembly
     from vessel_cad.exporter import (
@@ -32,24 +32,18 @@ except Exception:
     HAS_CADQUERY = False
 
 
-def cad_to_cfd_kwargs(cad_p: BottomMixerVesselParams) -> dict[str, Any]:
+def cad_to_cfd_kwargs(cad_p: BottomMixerVesselParams, target_cls: Any = None) -> dict[str, Any]:
     """
     Translates exact NovAseptic + IKA UTE CAD geometry (BottomMixerVesselParams)
     into the physical geometry & impeller fields of VisiMixExtendedParams.
+    Automatically includes H_liq_override & bottom_type when target_cls supports them.
     """
     V_m3 = max(cad_p.liquid_volume_m3(), 0.005)
-
-    # Blade-style hydrodynamics: swept hydrofoil has lower power draw & higher pumping efficiency
-    if cad_p.mag_blade_style == "swept_hydrofoil":
-        Np_mag, Nq_mag = 1.25, 0.72
-    else:
-        Np_mag, Nq_mag = 1.65, 0.62
-
-    # Scale vessel wall thickness & jacket holdup smoothly with vessel volume
+    Np_mag, Nq_mag = (1.25, 0.72) if cad_p.mag_blade_style == "swept_hydrofoil" else (1.65, 0.62)
     t_wall_m = min(max(0.003 + 0.0025 * (V_m3 ** (1.0 / 3.0)), 0.003), 0.008)
     V_jacket_m3 = max(0.11 * V_m3, 0.003)
 
-    return {
+    kw = {
         "V_total": V_m3,
         "T_tank": cad_p.T,
         "off_center_ratio": (
@@ -71,12 +65,21 @@ def cad_to_cfd_kwargs(cad_p: BottomMixerVesselParams) -> dict[str, Any]:
         "V_jacket": V_jacket_m3,
     }
 
+    if target_cls is not None:
+        field_names = {f.name for f in dataclasses.fields(target_cls)}
+        if "H_liq_override" in field_names:
+            kw["H_liq_override"] = float(cad_p.H)
+        if "bottom_type" in field_names:
+            kw["bottom_type"] = str(cad_p.bottom_type)
+    return kw
+
 
 def generate_transport_properties(cfd_p) -> str:
-    """Generates OpenFOAM constant/transportProperties matched to active Herschel-Bulkley inputs."""
+    """Generates OpenFOAM constant/transportProperties without clipping Newtonian/viscous fluids."""
     k_kin = cfd_p.K_ref / cfd_p.rho
     tau0_kin = cfd_p.tau_y_ref / cfd_p.rho
-    nu0_kin = max((cfd_p.tau_y_ref * cfd_p.m_reg) / cfd_p.rho, 1e-3)
+    low_shear_mu = cfd_p.tau_y_ref * cfd_p.m_reg + cfd_p.K_ref * (0.01 ** (cfd_p.n_flow - 1.0))
+    nu0_kin = min(max(low_shear_mu / cfd_p.rho, 10.0 * k_kin, 1e-3), 10.0)
     return f"""FoamFile
 {{
     version     2.0;
@@ -92,7 +95,7 @@ HerschelBulkleyCoeffs
     k           k    [0 2 -1 0 0 0 0] {k_kin:.6e};   // K / rho = {cfd_p.K_ref:.3f} / {cfd_p.rho:.1f}
     n           n    [0 0  0 0 0 0 0] {cfd_p.n_flow:.4f};
     tau0        tau0 [0 2 -2 0 0 0 0] {tau0_kin:.6e}; // tau_y / rho = {cfd_p.tau_y_ref:.2f} / {cfd_p.rho:.1f}
-    nu0         nu0  [0 2 -1 0 0 0 0] {nu0_kin:.6e};  // Unyielded cap (m_reg = {cfd_p.m_reg:.0f} s)
+    nu0         nu0  [0 2 -1 0 0 0 0] {nu0_kin:.6e};  // Unyielded cap (non-clipping for tau_y=0)
 }}
 
 rho             rho  [1 -3 0 0 0 0 0] {cfd_p.rho:.1f};
@@ -184,11 +187,7 @@ def generate_control_dict_functions(meta: dict, cfd_p) -> str:
 
 
 def build_full_openfoam_cfd_zip(result: BuildResult, cfd_p, include_step: bool = False) -> bytes:
-    """
-    Exports a complete OpenFOAM case bundle combining all CAD STLs, MRFProperties,
-    blockMeshDict, surfaceFeatureExtractDict, snappyHexMesh snippet, AND synchronized
-    Herschel-Bulkley transportProperties, kOmegaSST turbulenceProperties, and controlDict functions.
-    """
+    """Exports a complete coupled CAD + CFD OpenFOAM case bundle."""
     import os
     import tempfile
 
