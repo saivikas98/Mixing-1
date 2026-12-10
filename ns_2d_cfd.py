@@ -42,8 +42,19 @@ def _solve_implicit_cyl_transport(
     k_int = (ii * nz + jj).ravel()
 
     ri = r[ii].ravel()
-    u_r = ur[1:-1, 1:-1].ravel()
-    u_z = uz[1:-1, 1:-1].ravel()
+    u_r_2d = ur[1:-1, 1:-1]
+    u_z_2d = uz[1:-1, 1:-1]
+
+    c_rp = np.maximum(-u_r_2d, 0.0) / dr
+    c_rm = np.maximum(u_r_2d, 0.0) / dr
+    c_zp = np.maximum(-u_z_2d, 0.0) / dz
+    c_zm = np.maximum(u_z_2d, 0.0) / dz
+
+    # Enforce zero convective flux across solid walls, symmetry axis, and free surface
+    c_rp[-1, :] = 0.0
+    c_rm[0, :] = 0.0
+    c_zp[:, -1] = 0.0
+    c_zm[:, 0] = 0.0
 
     nu_c = nu_eff[1:-1, 1:-1].ravel()
     nu_rp = 0.5 * (nu_eff[1:-1, 1:-1] + nu_eff[2:, 1:-1]).ravel()
@@ -51,10 +62,10 @@ def _solve_implicit_cyl_transport(
     nu_zp = 0.5 * (nu_eff[1:-1, 1:-1] + nu_eff[1:-1, 2:]).ravel()
     nu_zm = 0.5 * (nu_eff[1:-1, 1:-1] + nu_eff[1:-1, :-2]).ravel()
 
-    a_rp = nu_rp * (ri + 0.5 * dr) / (ri * dr**2) + np.maximum(-u_r, 0.0) / dr
-    a_rm = nu_rm * (ri - 0.5 * dr) / (ri * dr**2) + np.maximum(u_r, 0.0) / dr
-    a_zp = nu_zp / (dz**2) + np.maximum(-u_z, 0.0) / dz
-    a_zm = nu_zm / (dz**2) + np.maximum(u_z, 0.0) / dz
+    a_rp = nu_rp * (ri + 0.5 * dr) / (ri * dr**2) + c_rp.ravel()
+    a_rm = nu_rm * (ri - 0.5 * dr) / (ri * dr**2) + c_rm.ravel()
+    a_zp = nu_zp / (dz**2) + c_zp.ravel()
+    a_zm = nu_zm / (dz**2) + c_zm.ravel()
     a_p = (
         (1.0 / dt)
         + a_rp
@@ -134,12 +145,23 @@ def _solve_ns_energy_transient(
     k_zp = 0.5 * (k_eff[1:-1, 1:-1] + k_eff[1:-1, 2:]).ravel()
     k_zm = 0.5 * (k_eff[1:-1, 1:-1] + k_eff[1:-1, :-2]).ravel()
 
-    u_r = ur[1:-1, 1:-1].ravel()
-    u_z = uz[1:-1, 1:-1].ravel()
-    a_rp = k_rp * (ri + 0.5 * dr) / (ri * dr**2) + rcp * np.maximum(-u_r, 0.0) / dr
-    a_rm = k_rm * (ri - 0.5 * dr) / (ri * dr**2) + rcp * np.maximum(u_r, 0.0) / dr
-    a_zp = k_zp / (dz**2) + rcp * np.maximum(-u_z, 0.0) / dz
-    a_zm = k_zm / (dz**2) + rcp * np.maximum(u_z, 0.0) / dz
+    u_r_2d = ur[1:-1, 1:-1]
+    u_z_2d = uz[1:-1, 1:-1]
+    c_rp = rcp * np.maximum(-u_r_2d, 0.0) / dr
+    c_rm = rcp * np.maximum(u_r_2d, 0.0) / dr
+    c_zp = rcp * np.maximum(-u_z_2d, 0.0) / dz
+    c_zm = rcp * np.maximum(u_z_2d, 0.0) / dz
+
+    # Enforce zero convective flux across solid walls, symmetry axis, and free surface
+    c_rp[-1, :] = 0.0  # Outer tank wall (r = R)
+    c_rm[0, :] = 0.0   # Symmetry axis (r = 0)
+    c_zp[:, -1] = 0.0  # Top free surface (z = H)
+    c_zm[:, 0] = 0.0   # Bottom dish (z = 0)
+
+    a_rp = k_rp * (ri + 0.5 * dr) / (ri * dr**2) + c_rp.ravel()
+    a_rm = k_rm * (ri - 0.5 * dr) / (ri * dr**2) + c_rm.ravel()
+    a_zp = k_zp / (dz**2) + c_zp.ravel()
+    a_zm = k_zm / (dz**2) + c_zm.ravel()
     a_p = (rcp / dt_T) + a_rp + a_rm + a_zp + a_zm
 
     k_bot = np.arange(nx) * nz
@@ -199,7 +221,7 @@ def solve_2d_navier_stokes_cfd(
     Solves coupled 2D Axisymmetric Swirling Navier-Stokes (psi-omega-v_theta) +
     Herschel-Bulkley non-Newtonian viscosity + Laminar/Turbulent RANS closure +
     Transient 2D Convective-Diffusive Energy on an (N_r + 2) x (N_z + 2) node grid
-    whose interior slice [1:-1, 1:-1] maps 1-to-1 onto Tab 1's (N_r x N_z) compartments.
+    whose interior slice [1:-1, 1:-1] maps 1-to-1 onto Tab 2's (N_r x N_z) compartments.
     """
     Nr, Nz = m["Nr"], m["Nz"]
     nx, nz = Nr + 2, Nz + 2
