@@ -5,17 +5,23 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from cad_cfd_bridge import (
+    BottomMixerVesselParams,
+    cad_to_cfd_kwargs,
+    generate_transport_properties,
+    get_hs_preset,
+    get_mag_preset,
+)
 from ns_2d_cfd import solve_2d_navier_stokes_cfd
 
 
 def run_all_verification_tests(solvers: dict) -> tuple:
     """
-    Executes 12 automated physical conservation, numerical stability, and
-    edge-case stress tests across the DAE, 2D Navier-Stokes, PBE, and FD engines.
+    Executes 15 automated physical conservation, circulation-direction, 1st-Law thermal,
+    CAD-bridge, and edge-case stress tests across all solvers.
     """
     ParamsCls = solvers["ParamsCls"]
     build_mesh = solvers["build_mesh"]
-    solve_alg = solvers["solve_alg"]
     integrate_dae = solvers["integrate_dae"]
     compute_diag = solvers["compute_diag"]
     app_visc = solvers["app_visc"]
@@ -47,13 +53,12 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         d = compute_diag(sol.t, sol.y, p, m)
         return m, sol, d
 
-    def quick_ns(p, m, sol, d, mode="Auto (Laminar / Turbulent RANS)", n_iter=35):
+    def quick_ns(p, m, sol, d, mode="Auto (Laminar / Turbulent RANS)", n_iter=60):
         t1_T = (sol.y[1 : m["N_comp"], -1] - 273.15).reshape((p.n_r, p.n_z))
         Tj_avg = float(np.mean(sol.y[m["N_comp"], :]) - 273.15)
         sc = {k: float(d[k]) for k in ["M_mag_Nm", "M_rs_Nm", "v_jet_mag", "v_jet_rs", "Re_mag", "Re_rs", "v_tip_mag", "v_tip_rs", "P_tot_W", "U_avg", "T_bulk_C"]}
         return solve_2d_navier_stokes_cfd(p, m, sc, app_visc, t1_T, float(sol.t[-1]), Tj_avg, flow_mode=mode, n_iter=n_iter)
 
-    # 1. Mesh Volume Conservation Across Grid Sizes & 5 L Clamp
     def test_mesh_volumes():
         errs = []
         for nr, nz, vol in [(2, 3, 0.005), (4, 6, 0.020), (8, 12, 0.200), (16, 24, 1.000)]:
@@ -64,40 +69,41 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         max_e = max(errs)
         return max_e < 1e-12, f"max rel vol err = {max_e:.2e} across 2×3..16×24 & 5 L"
 
-    # 2. Stokes Streamfunction Machine-Precision Mass Conservation
     def test_stokes_mass():
         p = ParamsCls(n_r=6, n_z=9)
         m, sol, d = quick_dae(p, 40.0)
         ok = d["mass_balance_err"] < 1e-12 and d["tracer_mass_err_pct"] < 0.05
         return ok, f"max|ΣQin-ΣQout| = {d['mass_balance_err']:.2e} m³/s | tracer err = {d['tracer_mass_err_pct']:.4f}%"
 
-    # 3. Zero-RPM Degenerate Case (Both Mixers Off)
     def test_zero_rpm():
         p = ParamsCls(n_r=4, n_z=6, N_mag_rpm=0.0, N_rs_rpm=0.0)
         m, sol, d = quick_dae(p, 40.0)
         ns = quick_ns(p, m, sol, d, n_iter=20)
-        ok = np.all(np.isfinite(sol.y)) and np.all(np.isfinite(ns["T_C"])) and d["P_tot_W"] == 0.0 and ns["H_v_ns_mm"] == 0.0
-        return ok, f"P_tot={d['P_tot_W']:.1f} W, T_ns={np.mean(ns['T_C']):.2f} °C, zero NaNs"
+        ok = (
+            np.all(np.isfinite(sol.y))
+            and np.all(np.isfinite(ns["T_C"]))
+            and d["P_tot_W"] == 0.0
+            and ns["H_v_ns_mm"] == 0.0
+            and len(ns["res_hist"]) <= 2
+        )
+        return ok, f"P_tot=0 W, early-exit iters={len(ns['res_hist'])}, T_ns={np.mean(ns['T_C']):.2f} °C"
 
-    # 4. Single-Mixer Edge Cases (Mag Only & R-S Only)
     def test_single_mixers():
         p_mag = ParamsCls(n_r=4, n_z=6, N_mag_rpm=400.0, N_rs_rpm=0.0)
         m1, s1, d1 = quick_dae(p_mag, 40.0)
-        ns1 = quick_ns(p_mag, m1, s1, d1, n_iter=25)
+        ns1 = quick_ns(p_mag, m1, s1, d1, n_iter=35)
         p_rs = ParamsCls(n_r=4, n_z=6, N_mag_rpm=0.0, N_rs_rpm=3000.0)
         m2, s2, d2 = quick_dae(p_rs, 40.0)
-        ns2 = quick_ns(p_rs, m2, s2, d2, n_iter=25)
+        ns2 = quick_ns(p_rs, m2, s2, d2, n_iter=35)
         ok = np.isfinite(d1["d_32_um"]) and np.isfinite(d2["d_32_um"]) and np.all(np.isfinite(ns1["v_mag"])) and np.all(np.isfinite(ns2["v_mag"]))
         return ok, f"Mag-only d32={d1['d_32_um']:.1f} μm | R-S-only d32={d2['d_32_um']:.1f} μm"
 
-    # 5. Extreme Yield-Stress Cavern Stall (tau_y = 25 Pa)
     def test_cavern_stall():
         p = ParamsCls(n_r=4, n_z=6, tau_y_ref=25.0, K_ref=2.5, N_mag_rpm=180.0, N_rs_rpm=1500.0)
         m, sol, d = quick_dae(p, 40.0)
         ok = sol.success and d["H_c_ratio"] < 0.85 and d["dead_zone_pct"] > 5.0
         return ok, f"H_c/H = {d['H_c_ratio']:.2f}, dead zone = {d['dead_zone_pct']:.1f}%"
 
-    # 6. Second Law Positivity in Both Cooling & Heating Modes
     def test_second_law():
         p_cool = ParamsCls(n_r=4, n_z=6, T_init=313.15, T_j_in=283.15)
         _, _, d_c = quick_dae(p_cool, 30.0)
@@ -106,31 +112,28 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ok = d_c["S_gen_W_K"] > 0.0 and d_h["S_gen_W_K"] > 0.0
         return ok, f"Cooling S_gen = {d_c['S_gen_W_K']:.3f} W/K | Heating S_gen = {d_h['S_gen_W_K']:.3f} W/K"
 
-    # 7. Baffle Vortex Suppression Physics (0 vs 4 Baffles in Both Tab 1 & Tab 6)
     def test_baffle_vortex():
-        p0 = ParamsCls(n_r=5, n_z=7, n_baffles=0, N_mag_rpm=450.0)
+        p0 = ParamsCls(n_r=4, n_z=6, n_baffles=0, N_mag_rpm=450.0, tau_y_ref=0.0, K_ref=0.01, n_flow=1.0)
         m0, s0, d0 = quick_dae(p0, 30.0)
-        ns0 = quick_ns(p0, m0, s0, d0, n_iter=35)
+        ns0 = quick_ns(p0, m0, s0, d0, n_iter=60)
         p4 = replace(p0, n_baffles=4)
         m4, s4, d4 = quick_dae(p4, 30.0)
-        ns4 = quick_ns(p4, m4, s4, d4, n_iter=35)
+        ns4 = quick_ns(p4, m4, s4, d4, n_iter=60)
         ok = (d4["H_v_mm"] < d0["H_v_mm"]) and (ns4["H_v_ns_mm"] < ns0["H_v_ns_mm"])
-        return ok, f"Tab 1 Hv: {d0['H_v_mm']:.1f}→{d4['H_v_mm']:.1f} mm | NS Hv: {ns0['H_v_ns_mm']:.1f}→{ns4['H_v_ns_mm']:.1f} mm"
+        return ok, f"NoZ Hv: {d0['H_v_mm']:.1f}→{d4['H_v_mm']:.1f} mm | NS Hv (4×6): {ns0['H_v_ns_mm']:.1f}→{ns4['H_v_ns_mm']:.1f} mm"
 
-    # 8. 2D NS Minimum Grid (2x3) & Broadcasting Stress Test
     def test_ns_min_grid():
         p = ParamsCls(n_r=2, n_z=3)
         m, sol, d = quick_dae(p, 30.0)
-        ns = quick_ns(p, m, sol, d, n_iter=25)
+        ns = quick_ns(p, m, sol, d, n_iter=35)
         ok = ns["v_mag"].shape == (2, 3) and ns["T_C"].shape == (2, 3) and np.all(np.isfinite(ns["v_mag"]))
         return ok, f"shape={ns['v_mag'].shape}, residual={ns['res_hist'][-1]:.2e}"
 
-    # 9. 2D NS Laminar vs Turbulent Closure & 1st-Law Power Conservation
     def test_ns_laminar_vs_turb():
         p = ParamsCls(n_r=5, n_z=7, tau_y_ref=0.0, K_ref=0.005, n_flow=1.0)
         m, sol, d = quick_dae(p, 40.0)
-        ns_lam = quick_ns(p, m, sol, d, mode="Force Laminar (ν_t = 0)", n_iter=35)
-        ns_trb = quick_ns(p, m, sol, d, mode="Force Turbulent (RANS Mixing-Length + Van Driest)", n_iter=35)
+        ns_lam = quick_ns(p, m, sol, d, mode="Force Laminar (ν_t = 0)", n_iter=45)
+        ns_trb = quick_ns(p, m, sol, d, mode="Force Turbulent (RANS Mixing-Length + Van Driest)", n_iter=45)
         ok = (
             float(np.max(ns_lam["nu_ratio"])) == 0.0
             and float(np.max(ns_trb["nu_ratio"])) > 1.0
@@ -138,7 +141,6 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         )
         return ok, f"Lam max νt/ν={np.max(ns_lam['nu_ratio']):.1f} | Turb max νt/ν={np.max(ns_trb['nu_ratio']):.1f}× | 1st-Law err={ns_trb['power_err_pct']:.2e}%"
 
-    # 10. PBE Mass Conservation & Quantile Monotonicity (Fixed-Pivot & Koren TVD)
     def test_pbe_schemes():
         p = ParamsCls(n_r=4, n_z=6)
         m, sol, _ = quick_dae(p, 60.0)
@@ -150,13 +152,11 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ok = mono and r_fp["vol_err_pct"] < 0.05 and r_tv["vol_err_pct"] < 0.25
         return ok, f"FP drift={r_fp['vol_err_pct']:.4f}% (Dv50={fs1['Dv50']:.1f}μm) | TVD drift={r_tv['vol_err_pct']:.4f}% (Dv50={fs2['Dv50']:.1f}μm)"
 
-    # 11. Analytical Smoluchowski Aggregation Benchmark (pbepack)
     def test_smoluchowski():
         sm = run_smol()
         ok = sm["M1_err_pct"] < 1e-3 and sm["N_err_pct"] < 1.5
         return ok, f"M1 drift = {sm['M1_err_pct']:.6f}% | N(t) max err = {sm['N_err_pct']:.3f}%"
 
-    # 12. 2D Sparse FD Thermal Equilibrium Bounds (Zero-Power & Active-Power)
     def test_fd_thermal():
         p0 = ParamsCls(n_r=4, n_z=6, N_mag_rpm=0.0, N_rs_rpm=0.0)
         _, _, d0 = quick_dae(p0, 20.0)
@@ -169,6 +169,64 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ok = err0 < 1e-6 and float(np.min(T1_fd)) >= TjC - 1e-4 and float(np.max(T1_fd)) > TjC
         return ok, f"0-RPM equil err = {err0:.1e} °C | Active range = [{np.min(T1_fd):.2f}, {np.max(T1_fd):.2f}] °C"
 
+    def test_ns_circulation_direction():
+        p = ParamsCls(n_r=6, n_z=8, tau_y_ref=0.5, K_ref=0.10, n_flow=0.85, N_mag_rpm=350.0, N_rs_rpm=2500.0)
+        m, sol, d = quick_dae(p, 40.0)
+        ns = quick_ns(p, m, sol, d, n_iter=70)
+        uz_axis = float(np.mean(ns["uz"][0, :]))
+        uz_wall = float(np.mean(ns["uz"][-1, :]))
+        ok = uz_axis < 0.0 and uz_wall > 0.0
+        return ok, f"uz(axis)={uz_axis:+.4f} m/s (down) | uz(wall)={uz_wall:+.4f} m/s (up)"
+
+    def test_ns_vs_noz_thermal_1st_law():
+        p = ParamsCls(n_r=5, n_z=7, tau_y_ref=1.5, K_ref=0.35, N_mag_rpm=350.0, N_rs_rpm=3000.0)
+        m, sol, d = quick_dae(p, 90.0)
+        ns = quick_ns(p, m, sol, d, n_iter=60)
+        wb = ns["w_bulk"]
+        t1_T = (sol.y[1 : m["N_comp"], -1] - 273.15).reshape((p.n_r, p.n_z))
+        T_noz = float(np.sum(wb * t1_T))
+        T_ns = float(np.sum(wb * ns["T_C"]))
+        dT = abs(T_ns - T_noz)
+        ok = dT < 1.5
+        return ok, f"NoZ T_avg={T_noz:.2f} °C vs NS FV T_avg={T_ns:.2f} °C (|ΔT|={dT:.2f} °C)"
+
+    def test_cad_presets_and_openfoam_nu0():
+        specs = [
+            (50.0, 0.44, 0.36, "GMP 50 (GM05)", "IKA UTE 60"),
+            (100.0, 0.54, 0.48, "GMP 100 (GM1)", "IKA UTE 60"),
+            (150.0, 0.64, 0.52, "GMP 500 (GM5)", "IKA UTE 115"),
+            (200.0, 0.68, 0.61, "GMP 500 (GM5)", "IKA UTE 115"),
+            (250.0, 0.68, 0.75, "GMP 500 (GM5)", "IKA UTE 115"),
+            (300.0, 0.68, 0.88, "GMP 500 (GM5)", "IKA UTE 115"),
+        ]
+        max_vol_err = 0.0
+        for v_L, T_m, H_m, mp_n, hp_n in specs:
+            mp, hp = get_mag_preset(mp_n), get_hs_preset(hp_n)
+            cad_p = BottomMixerVesselParams(
+                T=T_m, H=H_m, bottom_type="elliptical",
+                mag_model_name=mp_n, mag_radial_offset=mp["recommended_mag_offset_mm"] / 1000.0,
+                mag_D=mp["mag_D_mm"] / 1000.0, mag_h_head=mp["mag_h_head_mm"] / 1000.0,
+                mag_d_hub=mp["mag_d_hub_mm"] / 1000.0, mag_base_d=mp["mag_base_d_mm"] / 1000.0,
+                mag_base_h=mp["mag_base_h_mm"] / 1000.0, mag_clearance=mp["mag_clearance_mm"] / 1000.0,
+                mag_rpm=mp["default_rpm"],
+                hs_model_name=hp_n, hs_radial_offset=mp["recommended_hs_offset_mm"] / 1000.0,
+                hs_d_rotor=hp["hs_d_rotor_mm"] / 1000.0, hs_h_rotor=hp["hs_h_rotor_mm"] / 1000.0,
+                hs_gap=hp["hs_gap_mm"] / 1000.0, hs_stator_thick=hp["hs_stator_thick_mm"] / 1000.0,
+                hs_clearance=hp["hs_clearance_mm"] / 1000.0, hs_base_d=hp["hs_base_d_mm"] / 1000.0,
+                hs_base_h=hp["hs_base_h_mm"] / 1000.0, hs_rpm=hp["default_rpm"],
+            )
+            cad_p.validate()
+            kw = cad_to_cfd_kwargs(cad_p, target_cls=ParamsCls)
+            assert kw["V_total"] > 0 and kw["D_mag"] > 0 and kw["D_rs"] > 0
+            max_vol_err = max(max_vol_err, abs(cad_p.liquid_volume_m3() * 1000.0 - v_L) / v_L * 100.0)
+
+        # Verify OpenFOAM nu0 does not clip viscous Newtonian fluids (tau_y = 0, K = 2.0)
+        p_visc = ParamsCls(tau_y_ref=0.0, K_ref=2.0, n_flow=1.0, rho=1000.0)
+        tp_txt = generate_transport_properties(p_visc)
+        nu0_val = float([ln for ln in tp_txt.splitlines() if "nu0" in ln and "[" in ln][0].split("]")[1].split(";")[0])
+        ok = max_vol_err < 3.0 and nu0_val > (p_visc.K_ref / p_visc.rho)
+        return ok, f"All 50–300 L CAD presets valid (max vol err={max_vol_err:.1f}%) | nu0={nu0_val:.4f} > k={p_visc.K_ref/p_visc.rho:.4f}"
+
     for label, fn in [
         ("1. Mesh Volume Conservation & 5 L V0 Clamp", test_mesh_volumes),
         ("2. Stokes Streamfunction Mass & Tracer Conservation", test_stokes_mass),
@@ -176,12 +234,15 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ("4. Single-Mixer Edge Cases (Mag-Only & R-S-Only)", test_single_mixers),
         ("5. Extreme Yield-Stress Cavern Stall (τ_y = 25 Pa)", test_cavern_stall),
         ("6. Second Law Positivity (Cooling & Heating Modes)", test_second_law),
-        ("7. Baffle Vortex Suppression (0 vs 4 Baffles)", test_baffle_vortex),
+        ("7. Baffle Vortex Suppression (0 vs 4 Baffles on Coarse Mesh)", test_baffle_vortex),
         ("8. 2D NS Minimum Grid (2×3) & Array Shapes", test_ns_min_grid),
         ("9. 2D NS Laminar/Turbulent Closure & 1st-Law Power", test_ns_laminar_vs_turb),
         ("10. PBE Conservation & Monotonicity (Fixed-Pivot & TVD)", test_pbe_schemes),
         ("11. Analytical Smoluchowski Aggregation (pbepack)", test_smoluchowski),
         ("12. 2D Sparse FD Thermal Equilibrium & Bounds", test_fd_thermal),
+        ("13. 2D NS Circulation Direction (Down Axis / Up Wall)", test_ns_circulation_direction),
+        ("14. 2D NS FV vs NoZ 1st-Law Bulk Thermal Agreement", test_ns_vs_noz_thermal_1st_law),
+        ("15. CAD-to-CFD 50–300 L Presets & OpenFOAM nu0 Non-Clipping", test_cad_presets_and_openfoam_nu0),
     ]:
         run_case(label, fn)
 
@@ -190,15 +251,15 @@ def run_all_verification_tests(solvers: dict) -> tuple:
 
 
 def render_verification_tab(solvers: dict, show_df_fn):
-    """Renders Tab 8: One-Click Automated Bug, Edge-Case & Physics Verification Suite."""
-    st.subheader("Automated Bug Audit, Edge-Case Stress Tests & Physics Verification (12 Tests)")
+    """Renders Tab 9: One-Click Automated Bug, Edge-Case & Physics Verification Suite."""
+    st.subheader("Automated Bug Audit, Edge-Case Stress Tests & Physics Verification (15 Tests)")
     st.caption(
-        "Runs live end-to-end tests across DAE hydrodynamics, 2D Navier–Stokes (Laminar & Turbulent), "
-        "PBE (Fixed-Pivot & Koren TVD), 2D FD thermal balance, and degenerate edge cases (0 RPM, 2×3 mesh, 25 Pa yield stress)."
+        "Runs live end-to-end tests across CAD presets, OpenFOAM dictionaries, DAE hydrodynamics, "
+        "2D Navier–Stokes (Laminar & Turbulent, circulation direction, FV energy), PBE, and 2D FD thermal balance."
     )
 
-    if st.button("Run Full 12-Test Automated Bug & Physics Suite", type="primary"):
-        with st.spinner("Executing 12 automated numerical, conservation & edge-case tests..."):
+    if st.button("Run Full 15-Test Automated Bug & Physics Suite", type="primary"):
+        with st.spinner("Executing 15 automated numerical, conservation & CAD-CFD tests..."):
             rows, n_pass, n_tot = run_all_verification_tests(solvers)
 
         if n_pass == n_tot:
@@ -209,4 +270,4 @@ def render_verification_tab(solvers: dict, show_df_fn):
         df = pd.DataFrame(rows, columns=["Test Case", "Status", "Measured Verification Detail", "Runtime"])
         show_df_fn(df)
     else:
-        st.info("Click the button above to execute all 12 runtime tests on this environment (~3–6 seconds).")
+        st.info("Click the button above to execute all 15 runtime tests on this environment (~4–8 seconds).")
