@@ -613,14 +613,25 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, m: dict)
     mu_wall_avg = float(np.mean(alg["mu"][1 + (Nr - 1) * Nz + np.arange(Nz)]))
     v_theta = solve_swirl_velocity(M_mag + 0.3 * M_rs, mu_wall_avg, H_liq, p)
 
-    v_mag_2d = np.sqrt(vz_2d**2 + vr_2d**2 + (v_theta * (m["r_mid"] / m["R"])[:, None] * 0.5) ** 2)
+    # 2D Rankine-wall radial profile + viscous/baffle axial swirl decay (volume-normalized to v_theta)
+    r_norm = m["r_mid"] / m["R"]
+    z_norm = m["z_mid"] / H_liq
+    f_r = (r_norm / 0.65) / np.sqrt(1.0 + (r_norm / 0.65) ** 4)
+    lam_z = 0.85 + 1.50 * max(1.0 - min(alg["cav_ratio"], 1.0), 0.0) + 0.35 * p.n_baffles
+    f_z = np.exp(-lam_z * np.maximum(z_norm - 0.10, 0.0))
+    f_2d = np.outer(f_r, f_z)
+    w_bulk_2d = V[1:].reshape((Nr, Nz)) / np.sum(V[1:])
+    v_theta_2d = v_theta * f_2d / max(float(np.sum(w_bulk_2d * f_2d)), 1e-6)
+
+    # Full 3D speed magnitude sqrt(u_r^2 + u_z^2 + v_theta^2) matching 2D Navier-Stokes definition
+    v_mag_2d = np.sqrt(vz_2d**2 + vr_2d**2 + v_theta_2d**2)
     v_zones = np.empty(N_comp)
     v_zones[0] = v_jet_rs
     v_zones[1:] = v_mag_2d.ravel()
 
     v_ax_up, v_ax_down, v_rad_low = float(np.max(vz_2d[-1, :])), float(abs(np.min(vz_2d[0, :]))), float(np.max(np.abs(vr_2d[:, 0])))
     v_wall = float(np.sqrt(v_ax_up**2 + v_theta**2))
-    v_surf = float(np.sqrt(np.mean(vr_2d[:, -1] ** 2) + (0.85 * v_theta) ** 2))
+    v_surf = float(np.sqrt(np.mean(vr_2d[:, -1] ** 2) + np.mean(v_theta_2d[:, -1] ** 2)))
 
     eps, mu, gamma_z = alg["eps"], alg["mu"], alg["gamma"]
     nu, tau_z = mu / p.rho, mu * gamma_z
@@ -1349,7 +1360,7 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
     hx, hy = cad_p.hs_xy()
     return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v5.0)",
+        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v5.1)",
         "=" * 78,
         f"CAD    : {cad_p.mag_model_name} ({cad_p.mag_blade_style}) + {cad_p.hs_model_name} | Head={cad_p.bottom_type}",
         f"Origins: Mag=({mx*1000:.0f}, {my*1000:.0f}) mm | HS=({hx*1000:.0f}, {hy*1000:.0f}) mm",
@@ -1371,7 +1382,7 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
 # 8. STREAMLIT CAD + CFD UNIFIED SESSION STATE & SIDEBAR
 # ==============================================================================
 st.set_page_config(page_title="NovAseptic + IKA UTE: 3D CAD & Multi-Physics CFD", layout="wide")
-st.title("NovAseptic® GMP & IKA UTE: Unified 3D CAD + Multi-Physics CFD (v5.0)")
+st.title("NovAseptic® GMP & IKA UTE: Unified 3D CAD + Multi-Physics CFD (v5.1)")
 st.caption(
     "Single-Source 3D B-Rep CAD (OpenFOAM STLs/STEP) • 385-Compartment Pseudo-CFD DAE • "
     "2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • VisiMix + DLVO • GP-UQ Scale-Up • PBE • 2D PINN"
@@ -1607,7 +1618,6 @@ cad_params = BottomMixerVesselParams(
     lin_tol=lin_tol_mm / 1000.0,
 )
 
-# Validate CAD geometry & build B-Rep assembly when CadQuery is available
 cad_result = None
 cad_error = None
 if HAS_CADQUERY:
@@ -1629,7 +1639,6 @@ else:
     except Exception as exc:
         cad_error = str(exc)
 
-# Bridge CAD geometry directly into CFD VisiMixExtendedParams
 bridge_kw = cad_to_cfd_kwargs(cad_params)
 params = VisiMixExtendedParams(
     n_r=n_r,
@@ -1661,7 +1670,6 @@ with st.spinner(f"Solving sparse-Jacobian {n_r * n_z + 1}-compartment CFD DAE on
         dataclasses.asdict(params), float(t_end_s)
     )
 
-# Top-level unified CAD + CFD KPI bar
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("CAD Liquid Volume", f"{V_L:,.1f} L", delta=f"T={T_mm:.0f} mm")
 c2.metric("95% Blend Time (t₉₅)", fmt_blend(diag["t_95_s"], float(t_end_s)))
@@ -2137,7 +2145,7 @@ with tab6:
     nc1, nc2, nc3 = st.columns([1.4, 1.3, 1.0])
     ns_mode = nc1.selectbox("Navier-Stokes Turbulence Closure", ["Auto (Laminar / Turbulent RANS)", "Force Laminar (ν_t = 0)", "Force Turbulent (RANS Mixing-Length + Van Driest)"])
     cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
-    ns_iters = nc3.slider("NS Picard Iterations", 40, 180, 90, step=10)
+    ns_iters = nc3.slider("NS Picard Iterations", 40, 220, 150, step=10)
 
     t1_T = (y_arr[1 : mesh["N_comp"], -1] - 273.15).reshape((n_r, n_z))
     T_j_avg_C = float(np.mean(y_arr[mesh["N_comp"], :]) - 273.15)
