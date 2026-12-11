@@ -263,7 +263,7 @@ def render_verification_tab(solvers: dict, show_df_fn):
             rows, n_pass, n_tot = run_all_verification_tests(solvers)
 
         if n_pass == n_tot:
-            st.success(f"ALL {n_pass} / {n_tot} TESTS PASSED — Zero bugs or conservation violations detected.")
+            st.success(f"ALL {n_pass} / {n_tot} TESTS PASSED — All implemented checks passed; this does not establish experimental CFD validation.")
         else:
             st.error(f"{n_pass} / {n_tot} tests passed — inspect failed or crashed rows below.")
 
