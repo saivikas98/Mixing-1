@@ -12,7 +12,7 @@ def _fmt_num(val: float, fmt: str = "{:.3f}", fallback: str = "N/A") -> str:
 def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> dict:
     """
     Computes scalar and 2D field-level quantitative discrepancies between
-    Tab 1 (Network-of-Zones DAE) and Tab 6 (2D Axisymmetric Navier-Stokes / RANS).
+    Tab 2 (Network-of-Zones DAE) and Tab 7 (2D Axisymmetric Navier-Stokes / RANS).
     """
     Nr, Nz = m["Nr"], m["Nz"]
     wb = ns["w_bulk"]
@@ -51,11 +51,11 @@ def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> d
     # --- Scalar Comparisons ---
     v_avg_t1, v_avg_ns = float(np.sum(wb * t1_v)), float(np.sum(wb * ns_v))
     v_max_t1, v_max_ns = float(np.max(t1_v)), float(np.max(ns_v))
-    vth_t1, vth_ns = float(d["v_theta"]), float(np.max(np.abs(ns["v_theta"])))
+    vth_t1, vth_ns = float(d.get("v_theta_peak", d["v_theta"])), float(np.max(np.abs(ns["v_theta"])))
     T_avg_t1, T_avg_ns = float(np.sum(wb * t1_T)), float(np.sum(wb * ns_T))
     T_max_t1, T_max_ns = float(np.max(t1_T)), float(np.max(ns_T))
     g_avg_t1, g_avg_ns = float(np.sum(wb * t1_g)), float(np.sum(wb * ns_g))
-    dz_t1, dz_ns = float(d["dead_zone_pct"]), float(ns["dead_zone_pct"])
+    dz_t1, dz_ns = float(d.get("dead_zone_low_total_pct", d["dead_zone_pct"])), float(ns.get("dead_zone_low_total_pct", ns["dead_zone_pct"]))
     hv_t1, hv_ns = float(d["H_v_mm"]), float(ns["H_v_ns_mm"])
 
     p_vavg = rel_pct(v_avg_t1, v_avg_ns, 1e-4)
@@ -85,7 +85,7 @@ def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> d
             f"{v_avg_ns - v_avg_t1:+.3f}",
             f"{p_vavg:.1f}%",
             status_pct(p_vavg),
-            "Tab 6 resolves wall drag & secondary eddies" if p_vavg > 15 else "Strong bulk momentum agreement",
+            "Tab 7 resolves wall drag & secondary eddies" if p_vavg > 15 else "Strong bulk momentum agreement",
         ),
         (
             "Peak Bulk Velocity [m/s]",
@@ -130,7 +130,7 @@ def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> d
             f"{g_avg_ns - g_avg_t1:+.1f}",
             f"{p_gavg:.1f}%",
             status_pct(p_gavg),
-            "Tab 1 micro-shear √(ε/ν) vs Tab 6 resolved √(2S:S)",
+            "Both models use implicit dissipation-equivalent shear √(ε/ν)",
         ),
         (
             "Dead Zone Volume [%]",
@@ -148,7 +148,7 @@ def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> d
             f"{hv_ns - hv_t1:+.1f} mm",
             f"{p_hv:.1f}%",
             status_pct(p_hv),
-            "Tab 1 Rankine conservative bound vs NS surface swirl" if p_hv > 15 else "Vortex depth predictions agree",
+            "Tab 2 Rankine conservative bound vs NS surface swirl" if p_hv > 15 else "Vortex depth predictions agree",
         ),
     ]
 
@@ -206,7 +206,7 @@ def _build_markdown_spec(p, m: dict, d: dict, t_end_s: float, live_cmp: dict = N
         "7. **Population Balance Equation (Fixed-Pivot & Koren TVD):**",
         "   `d(phi_{z,k})/dt = Transport + Breakup(tau_turb + tau_shear vs 4*sigma/d) + Coalescence(Coulaloglou-Tavlarides * alpha_DLVO)`",
         "",
-        "## 3. Live Verification Outputs (Tab 1 NoZ DAE)",
+        "## 3. Live Verification Outputs (Tab 2 NoZ DAE)",
         f"- **Total Shaft Power:** {d['P_tot_W']:.1f} W (Mag = {d['P_mag_W']:.1f} W, R-S = {d['P_rs_W']:.1f} W)",
         f"- **95% Blend Time (t_95):** {_fmt_num(d['t_95_s'], '{:.2f} s', f'> {t_end_s:.0f} s')}",
         f"- **Shear-Gap Single-Pass Spike (dT_pass):** +{d['dT_pass_rs_C']:.2f} °C",
@@ -219,8 +219,8 @@ def _build_markdown_spec(p, m: dict, d: dict, t_end_s: float, live_cmp: dict = N
     if live_cmp is not None and ns is not None:
         lines.extend([
             "",
-            f"## 4. Live Quantitative Comparison: Tab 1 (NoZ) vs Tab 6 (2D Navier-Stokes — {ns['active_regime']})",
-            "| Metric | Tab 1 (NoZ) | Tab 6 (2D NS) | Diff (NS - Tab 1) | % Diff | Status |",
+            f"## 4. Live Quantitative Comparison: Tab 2 (NoZ) vs Tab 7 (2D Navier-Stokes — {ns['active_regime']})",
+            "| Metric | Tab 2 (NoZ) | Tab 7 (2D NS) | Diff (NS - Tab 2) | % Diff | Status |",
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ])
         for row in live_cmp["scalar_rows"]:
@@ -229,10 +229,10 @@ def _build_markdown_spec(p, m: dict, d: dict, t_end_s: float, live_cmp: dict = N
     lines.extend([
         "",
         "## 5. Model Selection & Accuracy Guidance",
-        "- **Tab 1 (NoZ DAE):** Authoritative for 1st/2nd Law thermodynamics, two-way thermo-rheology, dynamic jacket cooling, Z0 shear-gap spike (dT_pass), cavitation margin, Kolmogorov scale (eta_0), and blend time (t_95).",
-        "- **Tab 6 (2D Navier-Stokes / RANS):** Authoritative for bulk momentum conservation, no-slip wall boundary layers, secondary centrifugal eddies, corner dead zones, laminar-vs-turbulent transition, and swirl decay.",
-        "- **Tab 5 (Sparse FD / PINN):** Steady-state (t -> inf) effective-conduction ceiling, not finite-time batch temperature.",
-        "- **Tab 4 (PBE) vs Tab 2 (Hinze/Taylor):** Tab 2 gives the infinite-pass physical limit; Tab 4 gives finite-time Dv10/Dv50/Dv90 with pass count and coalescence.",
+        "- **Tab 2 (NoZ DAE):** Authoritative for 1st/2nd Law thermodynamics, two-way thermo-rheology, dynamic jacket cooling, Z0 shear-gap spike (dT_pass), cavitation margin, Kolmogorov scale (eta_0), and blend time (t_95).",
+        "- **Tab 7 (2D Navier-Stokes / RANS):** Authoritative for bulk momentum conservation, no-slip wall boundary layers, secondary centrifugal eddies, corner dead zones, laminar-vs-turbulent transition, and swirl decay.",
+        "- **Tab 6 (Sparse FD / PINN):** Steady-state (t -> inf) effective-conduction ceiling, not finite-time batch temperature.",
+        "- **Tab 5 (PBE) vs Tab 3 (Hinze/Taylor):** Tab 3 gives the infinite-pass physical limit; Tab 5 gives finite-time Dv10/Dv50/Dv90 with pass count and coalescence.",
         "",
         "## 6. Key Engineering Assumptions",
         "- Axisymmetric 2D cylindrical flow field (off-center magnetic mounting & baffles represented via azimuthally averaged drag).",
@@ -253,11 +253,11 @@ def render_documentation_tab(
     t1_T: np.ndarray = None,
     ns_mode: str = None,
 ):
-    """Renders Tab 7: Constants, Formulas, Solving Steps, Live Tab 1 vs Tab 6 % Diagnostics & Assumptions."""
+    """Renders Tab 8: Constants, Formulas, Solving Steps, Live Tab 2 vs Tab 7 % Diagnostics & Assumptions."""
     st.subheader("Complete Mathematical Basis, Constants, Result Reconciliation & Assumptions")
     st.caption(
         "Full white-box audit of every physical constant, governing PDE/ODE, solving pipeline, "
-        "live quantitative % discrepancy between Tab 1 and Tab 6, and engineering assumptions."
+        "live quantitative % discrepancy between Tab 2 and Tab 7, and engineering assumptions."
     )
 
     has_live_ns = ns is not None and t1_T is not None and t1_T.shape == ns["T_C"].shape
@@ -309,7 +309,7 @@ def render_documentation_tab(
                 ("Wall Nusselt Prefactor", "C_Nu / a / b", "0.54 / 0.67 / 0.33", "—", "Internal wall h_in (Sieder-Tate 0.14)"),
                 ("Hinze / Sauter Factors", "C_H / d32/dmax", "0.725 / 0.55", "—", "Inertial droplet size limit"),
                 ("Zwietering / Sherwood", "S / C_Sh", f"{p.S_zwietering:.1f} / 0.52", "—", "Off-bottom N_js & k_sl"),
-                ("RANS Mixing Length", "κ / C_s / Pr_t", "0.41 / 0.22 / 0.85", "—", "Tab 6 turbulent ν_t & k_eff"),
+                ("RANS Mixing Length", "κ / C_s / Pr_t", "0.41 / 0.20 / 0.85", "—", "Tab 7 turbulent ν_t & k_eff"),
                 ("Dead-Zone Threshold", "v_crit", f"{p.v_dead_crit:.2f}", "m/s", "Low-velocity stagnation flag"),
             ], columns=["Constant", "Symbol", "Value", "Units", "Used In"])
             show_df_fn(emp_df, container=c_col2)
@@ -364,7 +364,7 @@ def render_documentation_tab(
         st.latex(r"g_k = \frac{C_{b1}}{1+\phi_z}\left(\frac{\varepsilon_z^{1/3}}{d_k^{2/3}} + 0.05\,\dot{\gamma}_z\right)\exp\!\left(-C_{b2}\frac{4\sigma/d_k + 0.25\tau_{visc,d}}{\rho(\varepsilon_z d_k)^{2/3} + \mu_z\dot{\gamma}_z}\right)")
         st.latex(r"\Phi_{Koren}(r) = \max\!\left(0,\;\min\!\left(2r,\;\frac{1+2r}{3},\;2\right)\right)")
 
-        st.markdown("### 2.9 2D Axisymmetric Navier–Stokes / RANS CFD (Tab 6) & 2D PINN (Tab 5)")
+        st.markdown("### 2.9 2D Axisymmetric Navier–Stokes / RANS CFD (Tab 7) & 2D PINN (Tab 6)")
         st.latex(r"-\frac{\partial}{\partial r}\!\left(\frac{1}{r}\frac{\partial \psi}{\partial r}\right) - \frac{1}{r}\frac{\partial^2\psi}{\partial z^2} = \omega_\theta, \qquad u_r = -\frac{1}{r}\frac{\partial\psi}{\partial z}, \qquad u_z = \frac{1}{r}\frac{\partial\psi}{\partial r}")
         st.latex(r"\frac{\partial v_\theta}{\partial t} + u_r\frac{\partial v_\theta}{\partial r} + u_z\frac{\partial v_\theta}{\partial z} + \frac{u_r v_\theta}{r} = \frac{1}{r}\frac{\partial}{\partial r}\!\left(r\nu_{eff}\frac{\partial v_\theta}{\partial r}\right) + \frac{\partial}{\partial z}\!\left(\nu_{eff}\frac{\partial v_\theta}{\partial z}\right) - \frac{\nu_{eff}v_\theta}{r^2} + S_\theta - C_{drag}|v_\theta|v_\theta")
         st.latex(r"\frac{\partial \omega_\theta}{\partial t} + u_r\frac{\partial \omega_\theta}{\partial r} + u_z\frac{\partial \omega_\theta}{\partial z} - \frac{u_r\omega_\theta}{r} = \frac{1}{r}\frac{\partial(v_\theta^2)}{\partial z} + \mathcal{D}_{cyl}(\nu_{eff},\omega_\theta) + \frac{\partial f_{r,imp}}{\partial z}")
@@ -376,33 +376,33 @@ def render_documentation_tab(
     # ==========================================================================
     with st.expander("3. Step-by-Step Calculation & Solving Algorithms (Tabs 1–6)", expanded=False):
         st.markdown("""
-#### Pipeline A — Tab 1 & Tab 2 (High-Res Compartment DAE + VisiMix Diagnostics)
+#### Pipeline A — Tab 2 & Tab 3 (High-Res Compartment DAE + VisiMix Diagnostics)
 1. **Mesh Construction (`build_compartment_mesh`):** Compute liquid height $H_{liq}$ and dish/cylinder jacket areas (via `fluids.TANK` ASME torispherical geometry when available). Partition $V_{total} - V_0$ into $N_r \times N_z$ cylindrical rings, map hardware cells (`idx_mag`, `idx_rs_suc`, `idx_rs_jet`, `idx_top_wall`), and precompute the 5-point sparse Jacobian graph `jac_sparsity`.
 2. **Inner Algebraic Loop (`solve_algebraic_state`):** At every ODE timestep, run 6 damped fixed-point iterations coupling $T_i \to \mu_i(\dot{\gamma}_i, T_i) \to Re \to (N_p, N_q) \to (P_i, \varepsilon_i) \to \dot{\gamma}_{bulk,i} = \sqrt{\varepsilon_i/\nu_i}$ until rheology and shaft power are mutually self-consistent.
 3. **Divergence-Free Flow Assembly:** Compute Elson–Solomon cavern height $H_c$, evaluate the discrete vertex streamfunction $\psi_{i,j}$, take finite differences to obtain strictly divergence-free convective face flows $(q_z, q_r)$, superimpose symmetric turbulent exchange $Q_{ex}$ and the closed rotor-stator loop $Q_{rs}$.
 4. **Stiff ODE Integration (`integrate_dae_safe`):** Integrate $2N_{comp} + 1$ coupled states ($T_0\dots T_{N-1}, T_j, C_0\dots C_{N-1}$) using `scipy.integrate.solve_ivp(..., method="BDF", jac_sparsity=S)` with automatic `Radau` fallback.
 5. **Diagnostics & Rankine Vortex (`compute_visimix_diagnostics`):** Interpolate exact $t_{95}$ ($\mathrm{CoV} \le 0.05$) and $t_{99}$ ($\mathrm{CoV} \le 0.01$), solve the 1D angular momentum balance iteratively for $v_\theta$ and Rankine vortex depth $H_v$, evaluate wall heat transfer, Hinze/Taylor droplet limits, Zwietering $N_{js}$, and DLVO stability.
 
-#### Pipeline B — Tab 3 (FlowMLLab-Style GP-UQ Multi-Scale Optimizer)
+#### Pipeline B — Tab 4 (FlowMLLab-Style GP-UQ Multi-Scale Optimizer)
 1. **20 L Baseline:** Evaluate the 20 L reference vessel to lock in target $(t_{95}^*, \Delta T_{pass}^*, \eta_0^*)$.
 2. **Latin Hypercube DoE:** Draw $N_{LHS}$ space-filling $(N_{mag}, N_{rs})$ samples across commercial VFD bounds for 200 L and 1000 L and evaluate each via the full DAE, rejecting any sample failing the Second Law gate ($\dot{S}_{gen} < 0$).
 3. **Gaussian Process Surrogate + UQ:** Fit a Matérn-5/2 + WhiteKernel Gaussian Process per KPI on standardized inputs, predicting a $30 \times 30$ dense mean surface and $\pm 2\sigma$ epistemic uncertainty map.
 4. **Constrained Optimum & Exact Verification Gate:** Mask out points violating cavitation, cavern, or thermal drift constraints, pick the minimum weighted loss point on the GP surface, and run the **exact DAE** at that setpoint to report the true held-out GP error.
 
-#### Pipeline C — Tab 4 (6-Zone Coarse-Grained Fixed-Pivot / Koren TVD PBE)
+#### Pipeline C — Tab 5 (6-Zone Coarse-Grained Fixed-Pivot / Koren TVD PBE)
 1. **Conservative Coarse-Graining:** Aggregate the full $N_r \times N_z + 1$ DAE flow matrix $Q(t)$ and volume-averaged $(\varepsilon, \mu, \dot{\gamma})$ into 6 macro-zones via $Q_{macro} = G Q G^T$ at 18 time knots.
 2. **Grid & Pivot Matrices:** Build a 22-bin geometric diameter grid ($0.5\text{–}250\,\mu\text{m}$) and precompute Kumar–Ramkrishna Fixed-Pivot breakup ($W_{break}$) and coalescence ($C_{inc}$) matrices whose columns conserve dispersed volume identically.
 3. **Time Integration & Quantiles:** Integrate 132 coupled volume-fraction ODEs via `BDF` (selecting either Fixed-Pivot or flux-limited Koren TVD breakup, optionally scaling coalescence by DLVO $\alpha_{agg}$), then interpolate log-scale CDFs for $D_{v10}, D_{v50}, D_{v90}$, Span, and Sauter $d_{32}$.
 
-#### Pipeline D — Tab 5 (2D Axisymmetric Thermal Field: Sparse FD vs. PINN & V&V)
+#### Pipeline D — Tab 6 (2D Axisymmetric Thermal Field: Sparse FD vs. PINN & V&V)
 1. **Sparse FD Reference:** Assemble the steady 2D cylindrical Laplacian with Gaussian bottom-mixer heat sources and Robin jacket cooling and solve via sparse direct elimination (`spsolve`).
 2. **PINN Training:** Minimize $\mathcal{L} = \mathcal{L}_{PDE} + 5\,\mathcal{L}_{BC}$ using automatic differentiation (`torch.autograd.grad`) on normalized $(r/R, z/H)$ collocation points, then compute exact relative $L_2$ error against the Sparse FD field.
 3. **Analytical V&V Gates:** Check Stokes mass residual, tracer conservation, Second Law positivity, and run the analytical Smoluchowski constant-kernel aggregation benchmark ($N(t) = N_0 / (1 + \frac{1}{2}\beta_0 N_0 t)$).
 
-#### Pipeline E — Tab 6 (Embedded 2D Axisymmetric Navier–Stokes / RANS CFD)
-1. **Pre-Factorization:** Build and LU-factorize the cylindrical streamfunction Poisson operator once (`splu`) on an $(N_r+2)\times(N_z+2)$ mesh whose interior nodes align 1-to-1 with Tab 1's compartments.
+#### Pipeline E — Tab 7 (Embedded 2D Axisymmetric Navier–Stokes / RANS CFD)
+1. **Pre-Factorization:** Build and LU-factorize the cylindrical streamfunction Poisson operator once (`splu`) on an $(N_r+2)\times(N_z+2)$ mesh whose interior nodes align 1-to-1 with Tab 2's compartments.
 2. **Picard Momentum Loop:** Each iteration computes the full cylindrical strain-rate invariant $\dot{\gamma} = \sqrt{2\mathbf{S}:\mathbf{S}}$, updates $\nu_{eff} = \nu_{HB} + \nu_t$, solves strictly diagonally dominant upwind M-matrices for $v_\theta$ and $\omega_\theta$ (with Thom's no-slip wall vorticity and baffle drag), solves $\psi$ via `splu`, and recovers divergence-free $(u_r, u_z)$ until relative residual $< 10^{-4}$.
-3. **Transient 2D Energy & Free Surface:** Advance $T_{NS}(r, z, t)$ from $T_{init}$ to $t_{end}$ over 16 implicit Backward Euler steps using pre-factorized `splu`, integrate $dh/dr = v_\theta^2/(g r)$ for exact NS vortex depth, and map interior nodes directly against Tab 1.
+3. **Transient 2D Energy & Free Surface:** Advance $T_{NS}(r, z, t)$ from $T_{init}$ to $t_{end}$ over 16 implicit Backward Euler steps using pre-factorized `splu`, integrate $dh/dr = v_\theta^2/(g r)$ for exact NS vortex depth, and map interior nodes directly against Tab 2.
 """)
 
     # ==========================================================================
@@ -439,7 +439,7 @@ def render_documentation_tab(
         assump_df = pd.DataFrame([
             (
                 "2D Axisymmetric Flow Field",
-                "Both Tab 1 (NoZ) and Tab 6 (2D NS) solve on cylindrical (r, z) coordinates; off-center mounting & baffles enter as azimuthally averaged swirl drag.",
+                "Both Tab 2 (NoZ) and Tab 7 (2D NS) solve on cylindrical (r, z) coordinates; off-center mounting & baffles enter as azimuthally averaged swirl drag.",
                 "Cannot resolve asymmetric 3D jet-to-jet wake collisions between the magnetic mixer and rotor-stator, or local vortex eccentricity.",
                 "Verify exact 3D baffle wake dead zones only if placing dip tubes/probes directly behind a baffle.",
             ),
@@ -468,13 +468,13 @@ def render_documentation_tab(
                 "Verify jacket-side h_jacket and R_foul with a simple water heating/cooling batch test (high-shear off).",
             ),
             (
-                "Algebraic Mixing-Length RANS (Tab 6)",
-                "Tab 6 uses Prandtl mixing-length with Van Driest wall damping (l_mix = min(0.41 d_wall, 0.085 T)) instead of a 2-equation k-ε/k-ω transport model.",
+                "Algebraic Mixing-Length RANS (Tab 7)",
+                "Tab 7 uses Prandtl mixing-length with Van Driest wall damping (l_mix = min(0.41 d_wall, 0.085 T)) instead of a 2-equation k-ε/k-ω transport model.",
                 "Fast, unconditionally stable, and accurate for wall-bounded stirred circulation, but does not advect turbulent kinetic energy k downstream.",
-                "Use Tab 6 to verify Tab 1 circulation patterns, baffle swirl damping, and Laminar vs. Turbulent regimes.",
+                "Use Tab 7 to verify Tab 2 circulation patterns, baffle swirl damping, and Laminar vs. Turbulent regimes.",
             ),
             (
-                "PBE Kernel Calibration (Tab 4)",
+                "PBE Kernel Calibration (Tab 5)",
                 "Coulaloglou–Tavlarides breakup/coalescence constants (C_b1, C_b2, C_c1, C_c2) use literature defaults.",
                 "Absolute Dv50 depends strongly on surfactant adsorption kinetics and formulation chemistry.",
                 "Fit C_b2 to asymptotic equilibrium Dv50 and C_b1 to initial pass-count slope using 20 L Malvern laser-diffraction samples.",
@@ -485,15 +485,15 @@ def render_documentation_tab(
     # ==========================================================================
     # SECTION 6: LIVE TAB 1 VS TAB 6 % DISCREPANCY + WHY RESULTS DIFFER
     # ==========================================================================
-    with st.expander("6. Live Quantitative % Discrepancy (Tab 1 vs Tab 6), Root Causes & Most Accurate Model", expanded=True):
-        st.markdown("### 6.1 Automatic Live Quantitative Comparison: Tab 1 (NoZ DAE) vs. Tab 6 (2D Navier–Stokes)")
+    with st.expander("6. Live Quantitative % Discrepancy (Tab 2 vs Tab 7), Root Causes & Most Accurate Model", expanded=True):
+        st.markdown("### 6.1 Automatic Live Quantitative Comparison: Tab 2 (NoZ DAE) vs. Tab 7 (2D Navier–Stokes)")
 
         if has_live_ns and live_cmp is not None:
             st.caption(
-                f"Active Tab 6 Closure: **{ns['active_regime']}**  |  "
+                f"Active Tab 7 Closure: **{ns['active_regime']}**  |  "
                 f"Mesh: **{m['Nr']}×{m['Nz']}** interior cells  |  "
                 f"NS Continuity Residual: **{ns['max_div']:.2e} s⁻¹**  |  "
-                f"Symmetric % Diff = |NS − Tab 1| / max(|Tab 1|, |NS|)."
+                f"Symmetric % Diff = |NS − Tab 2| / max(|Tab 2|, |NS|)."
             )
 
             m1, m2, m3, m4 = st.columns(4)
@@ -504,7 +504,7 @@ def render_documentation_tab(
 
             scalar_df = pd.DataFrame(
                 live_cmp["scalar_rows"],
-                columns=["Metric", "Tab 1 (NoZ)", "Tab 6 (2D NS)", "Diff (NS − T1)", "% Diff", "Status", "Live Physical Interpretation"],
+                columns=["Metric", "Tab 2 (NoZ)", "Tab 7 (2D NS)", "Diff (NS − T2)", "% Diff", "Status", "Live Physical Interpretation"],
             )
             show_df_fn(scalar_df)
 
@@ -517,46 +517,46 @@ def render_documentation_tab(
         else:
             st.info(
                 "Pass `ns=ns, t1_T=t1_T, ns_mode=ns_mode` to `render_documentation_tab(...)` in `app.py` "
-                "to enable the live Tab 1 vs. Tab 6 quantitative % discrepancy table."
+                "to enable the live Tab 2 vs. Tab 7 quantitative % discrepancy table."
             )
 
         st.markdown("### 6.2 Root Causes & Engineering Significance of Inter-Tab Differences")
         diff_df = pd.DataFrame([
             (
-                "Velocity Field & Dead Zones\n(Tab 1 NoZ vs. Tab 6 2D NS)",
-                "Tab 1 prescribes a single analytical Stokes circulation loop modulated by cavern height H_c. Tab 6 solves the full cylindrical momentum PDEs (ω_θ, ψ, v_θ) with no-slip walls (Thom BC), local Herschel–Bulkley viscosity, turbulent eddy viscosity ν_t, and centrifugal secondary flows (∂v_θ²/∂z).",
+                "Velocity Field & Dead Zones\n(Tab 2 NoZ vs. Tab 7 2D NS)",
+                "Tab 2 prescribes a single analytical Stokes circulation loop modulated by cavern height H_c. Tab 7 solves the full cylindrical momentum PDEs (ω_θ, ψ, v_θ) with no-slip walls (Thom BC), local Herschel–Bulkley viscosity, turbulent eddy viscosity ν_t, and centrifugal secondary flows (∂v_θ²/∂z).",
                 "Exposes wall boundary-layer slowdown, corner stagnation pockets, and secondary counter-rotating eddies that a prescribed Stokes loop smooths over. Large divergence flags transitional/viscous flow instability.",
-                "Tab 6 (2D Navier–Stokes / RANS) — strictly solves conservation of linear & angular momentum with no-slip walls.",
+                "Tab 7 (2D Navier–Stokes / RANS) — strictly solves conservation of linear & angular momentum with no-slip walls.",
             ),
             (
-                "Swirl (v_θ) & Vortex Depth (H_v)\n(Tab 1 Rankine vs. Tab 6 NS)",
-                "Tab 1 computes a lumped 1D torque balance and applies the classical Rankine combined vortex formula. Tab 6 solves the 2D v_θ transport PDE with wall/baffle friction and integrates dh/dr = v_θ(r, H)²/(g·r) at the free surface.",
-                "Tab 6 captures axial decay of swirl between the bottom impeller and liquid surface (critical in viscous or tall vessels). Tab 1's Rankine formula acts as a conservative worst-case air-entrainment bound.",
-                "Tab 6 for physical surface shape; use Tab 1 as conservative GMP safety bound against air draw-down.",
+                "Swirl (v_θ) & Vortex Depth (H_v)\n(Tab 2 Rankine vs. Tab 7 NS)",
+                "Tab 2 computes a lumped 1D torque balance and applies the classical Rankine combined vortex formula. Tab 7 solves the 2D v_θ transport PDE with wall/baffle friction and integrates dh/dr = v_θ(r, H)²/(g·r) at the free surface.",
+                "Tab 7 captures axial decay of swirl between the bottom impeller and liquid surface (critical in viscous or tall vessels). Tab 2's Rankine formula acts as a conservative worst-case air-entrainment bound.",
+                "Tab 7 for physical surface shape; use Tab 2 as conservative GMP safety bound against air draw-down.",
             ),
             (
-                "Bulk Shear Rate & Dissipation\n(Tab 1 Z0+Micro vs. Tab 6 NS)",
-                "Tab 1 partitions shaft power across an explicit milliliter-scale Z0 shear gap (γ̇_rs = π N D / δ_gap) and computes bulk micro-shear √(ε/ν). Tab 6 computes macroscopic resolved mean-flow strain rate √(2 S:S) on the bulk grid without resolving the 0.5 mm stator slots.",
-                "Macro-grid CFD always underpredicts sub-grid rotor-stator shear by 10–100× unless the 0.5 mm slot is meshed with millions of cells. Conversely, Tab 1 cannot resolve exact wall-shear boundary layers.",
-                "Tab 1 for Z0 shear-gap physics (η_0, τ_E, ΔT_pass); Tab 6 for bulk wall-shear gradients.",
+                "Bulk Shear Rate & Dissipation\n(Tab 2 Z0+Micro vs. Tab 7 NS)",
+                "Tab 2 partitions shaft power across an explicit milliliter-scale Z0 shear gap (γ̇_rs = π N D / δ_gap) and computes bulk micro-shear √(ε/ν). Tab 7 computes macroscopic resolved mean-flow strain rate √(2 S:S) on the bulk grid without resolving the 0.5 mm stator slots.",
+                "Macro-grid CFD always underpredicts sub-grid rotor-stator shear by 10–100× unless the 0.5 mm slot is meshed with millions of cells. Conversely, Tab 2 cannot resolve exact wall-shear boundary layers.",
+                "Tab 2 for Z0 shear-gap physics (η_0, τ_E, ΔT_pass); Tab 7 for bulk wall-shear gradients.",
             ),
             (
-                "Temperature Distribution\n(Tab 1 vs. Tab 6 vs. Tab 5 FD/PINN)",
-                "Tab 1 solves two-way coupled transient thermal–rheology–jacket DAE (updating μ(T) -> P(t) and T_j(t)). Tab 6 solves transient 2D advection–diffusion up to t_end with turbulent k_eff and fixed power/avg T_j. Tab 5 solves steady-state (t → ∞) effective conduction only.",
-                "Tab 1 tracks true transient batch heat-up and single-pass Z0 thermal spikes; Tab 6 maps realistic 2D advective hot-spot spreading; Tab 5 gives the asymptotic thermal runaway ceiling if run indefinitely.",
-                "Tab 1 for exact global First/Second Law energy & Z0 spikes; Tab 6 for 2D spatial gradients; Tab 5 for t → ∞ ceiling.",
+                "Temperature Distribution\n(Tab 2 vs. Tab 7 vs. Tab 6 FD/PINN)",
+                "Tab 2 solves two-way coupled transient thermal–rheology–jacket DAE (updating μ(T) -> P(t) and T_j(t)). Tab 7 solves transient 2D advection–diffusion up to t_end with turbulent k_eff and fixed power/avg T_j. Tab 6 solves steady-state (t → ∞) effective conduction only.",
+                "Tab 2 tracks true transient batch heat-up and single-pass Z0 thermal spikes; Tab 7 maps realistic 2D advective hot-spot spreading; Tab 6 gives the asymptotic thermal runaway ceiling if run indefinitely.",
+                "Tab 2 for exact global First/Second Law energy & Z0 spikes; Tab 7 for 2D spatial gradients; Tab 6 for t → ∞ ceiling.",
             ),
             (
-                "Droplet / Particle Size\n(Tab 2 Hinze vs. Tab 4 PBE)",
-                "Tab 2 evaluates steady-state Hinze–Kolmogorov / Taylor limits (infinite passes, zero coalescence). Tab 4 integrates the transient 6-zone PBE over finite rotor-stator passes (t·Q_rs/V) with competing DLVO-weighted coalescence.",
-                "Tab 2 reveals the physical equipment limit (smallest droplet achievable at your RPM & σ); Tab 4 reveals actual batch duration needed, circulation lag (Z0 vs Z5), and PSD width (Span).",
-                "Tab 4 (PBE) for real batch Dv10/Dv50/Dv90 predictions once C_b1/C_b2 are fitted to lab laser-diffraction data.",
+                "Droplet / Particle Size\n(Tab 3 Hinze vs. Tab 5 PBE)",
+                "Tab 3 evaluates steady-state Hinze–Kolmogorov / Taylor limits (infinite passes, zero coalescence). Tab 5 integrates the transient 6-zone PBE over finite rotor-stator passes (t·Q_rs/V) with competing DLVO-weighted coalescence.",
+                "Tab 3 reveals the physical equipment limit (smallest droplet achievable at your RPM & σ); Tab 5 reveals actual batch duration needed, circulation lag (Z0 vs Z5), and PSD width (Span).",
+                "Tab 5 (PBE) for real batch Dv10/Dv50/Dv90 predictions once C_b1/C_b2 are fitted to lab laser-diffraction data.",
             ),
             (
-                "Scale-Up Optimum\n(Tab 3 GP-UQ vs. Exact DAE)",
-                "Tab 3 interpolates a Matérn-5/2 Gaussian Process across N_LHS Latin-Hypercube points to map the continuous 2D speed space rapidly.",
-                "Smooths nonlinear cavern/cavitation cliffs between sparse samples, which is why Tab 3 reports ±2σ uncertainty maps and runs an automatic exact-DAE verification gate at the chosen optimum.",
-                "Always rely on the Exact-DAE verified table numbers in Tab 3 (and increase N_LHS if GP error > 5%).",
+                "Scale-Up Optimum\n(Tab 4 GP-UQ vs. Exact DAE)",
+                "Tab 4 interpolates a Matérn-5/2 Gaussian Process across N_LHS Latin-Hypercube points to map the continuous 2D speed space rapidly.",
+                "Smooths nonlinear cavern/cavitation cliffs between sparse samples, which is why Tab 4 reports ±2σ uncertainty maps and runs an automatic exact-DAE verification gate at the chosen optimum.",
+                "Always rely on the Exact-DAE verified table numbers in Tab 4 (and increase N_LHS if GP error > 5%).",
             ),
         ], columns=[
             "Comparison Pair",
@@ -573,15 +573,15 @@ def render_documentation_tab(
             ("No-Slip Wall Boundary Layers", "❌ Free-slip compartment faces", "✅ Thom no-slip vorticity + Van Driest", "Robin thermal BC only", "N/A"),
             ("1st Law Energy Conservation", "✅ Exact two-way transient + dynamic jacket", "✅ Transient 2D advection–diffusion", "✅ Steady-state (t → ∞) limit", "Isothermal / coupled via μ(T)"),
             ("2nd Law Thermodynamics (S_gen ≥ 0)", "✅ Verified live every timestep", "⚠️ Implied via positive ν_eff & k_eff", "⚠️ Steady conduction only", "N/A"),
-            ("Two-Way Thermo-Rheology Feedback", "✅ μ(T, γ̇) updates Re, Np, P, U live", "⚠️ Seeded from T_1; fixed P_tot", "❌ Fixed k_eff & P_tot", "✅ Reads live μ(t) from Tab 1"),
+            ("Two-Way Thermo-Rheology Feedback", "✅ μ(T, γ̇) updates Re, Np, P, U live", "⚠️ Seeded from T_1; fixed P_tot", "❌ Fixed k_eff & P_tot", "✅ Reads live μ(t) from Tab 2"),
             ("Phase Stability / Cavitation (Antoine)", "✅ Checked live at R-S suction eye", "❌ Single-phase incompressible", "❌ Not modeled", "✅ Interfacial tension + DLVO"),
             ("Sub-Grid 0.5 mm Shear-Gap Resolution", "✅ Explicit Z0 control volume (ΔT_pass)", "❌ Sub-grid (cannot mesh 0.5 mm gap)", "❌ Gaussian smeared heat source", "✅ Explicit Z0 breakup zone"),
         ], columns=[
             "Fundamental Physical Law",
-            "Tab 1 (NoZ DAE)",
-            "Tab 6 (2D NS / RANS)",
-            "Tab 5 (2D FD / PINN)",
-            "Tab 4 (Coupled PBE)",
+            "Tab 2 (NoZ DAE)",
+            "Tab 7 (2D NS / RANS)",
+            "Tab 6 (2D FD / PINN)",
+            "Tab 5 (Coupled PBE)",
         ])
         show_df_fn(law_df)
 
@@ -591,19 +591,19 @@ def render_documentation_tab(
         if d["Re_mag"] < 200.0 or p.tau_y_ref >= 3.0:
             advisories.append(
                 f"**Viscous / Yield-Stress Regime Active (`Re_mag = {d['Re_mag']:.0f}`, `τ_y = {p.tau_y_ref:.1f} Pa`):** "
-                "Tab 1 and Tab 6 diverge more on dead zones because Tab 6 resolves viscous wall drag and local yield-stress "
-                "stagnation directly from Navier–Stokes, whereas Tab 1 uses the Elson–Solomon cavern correlation. "
-                "Trust **Tab 6** for dead-zone mapping and **Tab 1** for shaft power & thermal spike."
+                "Tab 2 and Tab 7 diverge more on dead zones because Tab 7 resolves viscous wall drag and local yield-stress "
+                "stagnation directly from Navier–Stokes, whereas Tab 2 uses the Elson–Solomon cavern correlation. "
+                "Trust **Tab 7** for dead-zone mapping and **Tab 2** for shaft power & thermal spike."
             )
         else:
             advisories.append(
                 f"**Inertial / Turbulent Regime Active (`Re_mag = {d['Re_mag']:.0f}`):** "
-                "Tab 1 and Tab 6 track bulk circulation and average temperature closely. Toggle Tab 6 between "
+                "Tab 2 and Tab 7 track bulk circulation and average temperature closely. Toggle Tab 7 between "
                 "`Force Laminar` and `Force Turbulent (RANS)` to inspect how eddy viscosity ν_t drives bulk mixing."
             )
 
         if has_live_ns and live_cmp is not None and abs(live_cmp["ddz_pp"]) > 10.0:
-            more_cons = "Tab 6 (2D NS)" if live_cmp["ddz_pp"] > 0 else "Tab 1 (NoZ)"
+            more_cons = "Tab 7 (2D NS)" if live_cmp["ddz_pp"] > 0 else "Tab 2 (NoZ)"
             advisories.append(
                 f"**Live Dead-Zone Divergence Detected (`Δ = {live_cmp['ddz_pp']:+.1f} pp`):** "
                 f"**{more_cons}** predicts higher stagnation for your current rheology/RPM. Size your minimum magnetic "
@@ -612,16 +612,16 @@ def render_documentation_tab(
 
         if p.n_baffles == 0 and d["H_v_mm"] > 40.0:
             advisories.append(
-                f"**Unbaffled Swirl Vortex (`n_baffles = 0`, Tab 1 `H_v = {d['H_v_mm']:.0f} mm`):** "
-                "Tab 1's Rankine vortex is typically deeper than Tab 6's NS free-surface curve because Tab 6 accounts for "
-                "axial momentum dissipation before swirl reaches the liquid surface. Use **Tab 1** as your conservative GMP "
-                "anti-foaming limit and **Tab 6** for the realistic surface profile."
+                f"**Unbaffled Swirl Vortex (`n_baffles = 0`, Tab 2 `H_v = {d['H_v_mm']:.0f} mm`):** "
+                "Tab 2's Rankine vortex is typically deeper than Tab 7's NS free-surface curve because Tab 7 accounts for "
+                "axial momentum dissipation before swirl reaches the liquid surface. Use **Tab 2** as your conservative GMP "
+                "anti-foaming limit and **Tab 7** for the realistic surface profile."
             )
 
         if p.N_rs_rpm > 0:
             advisories.append(
                 f"**High-Shear Rotor-Stator Active (`{p.N_rs_rpm:.0f} RPM`, `ΔT_pass = +{d['dT_pass_rs_C']:.2f} °C`):** "
-                "Only **Tab 1** (and **Tab 4 PBE** coupled to it) resolves the 0.5 mm stator clearance (Z0). Never use Tab 6's "
+                "Only **Tab 2** (and **Tab 5 PBE** coupled to it) resolves the 0.5 mm stator clearance (Z0). Never use Tab 7's "
                 "bulk grid shear rate to size emulsion droplets or evaluate API thermal degradation inside the rotor-stator head."
             )
 
@@ -631,8 +631,8 @@ def render_documentation_tab(
         st.success(
             "**Master Engineering Rule (No-CFD GMP Workflow):** No single reduced-order model captures every length scale simultaneously. "
             "Pair the solvers as a dual physics check:\n"
-            "1. **Tab 1 (NoZ DAE):** Authoritative for **First/Second Law thermodynamics, global energy balance, dynamic jacket cooling, Z0 single-pass ΔT_pass, cavitation margin, and macro blend time (t₉₅)**.\n"
-            "2. **Tab 6 (2D Navier–Stokes / RANS):** Authoritative for **bulk momentum conservation, no-slip wall shear, laminar/turbulent transition, secondary eddies, and corner dead zones**.\n"
-            "3. **Tab 4 (PBE):** Authoritative for **finite-time Dv10/Dv50/Dv90 particle/droplet evolution**, and **Tab 5 (FD/PINN)** strictly for the **long-term (t → ∞) thermal ceiling**.\n"
-            "4. Whenever Tab 1 and Tab 6 disagree by > 25% on a critical safety metric (dead zones, vortex depth, or peak temperature), design to the **more conservative value** and calibrate `Np_mag_turb` / `Np_rs_turb` with a 10-minute water-trial VFD power measurement."
+            "1. **Tab 2 (NoZ DAE):** Authoritative for **First/Second Law thermodynamics, global energy balance, dynamic jacket cooling, Z0 single-pass ΔT_pass, cavitation margin, and macro blend time (t₉₅)**.\n"
+            "2. **Tab 7 (2D Navier–Stokes / RANS):** Authoritative for **bulk momentum conservation, no-slip wall shear, laminar/turbulent transition, secondary eddies, and corner dead zones**.\n"
+            "3. **Tab 5 (PBE):** Authoritative for **finite-time Dv10/Dv50/Dv90 particle/droplet evolution**, and **Tab 6 (FD/PINN)** strictly for the **long-term (t → ∞) thermal ceiling**.\n"
+            "4. Whenever Tab 2 and Tab 7 disagree by > 25% on a critical safety metric (dead zones, vortex depth, or peak temperature), design to the **more conservative value** and calibrate `Np_mag_turb` / `Np_rs_turb` with a 10-minute water-trial VFD power measurement."
         )
