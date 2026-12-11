@@ -131,3 +131,4 @@ class BottomMixerVesselParams:
 
     def cache_key(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
+
