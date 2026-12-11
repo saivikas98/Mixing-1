@@ -30,3 +30,4 @@ __all__ = [
     "generate_snappy_snippet",
     "generate_mrf_properties",
 ]
+
