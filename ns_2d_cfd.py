@@ -776,3 +776,4 @@ def solve_2d_navier_stokes_cfd(
         "torque_err_pct": torque_err_pct,
         "w_bulk": w_bulk,
     }
+
