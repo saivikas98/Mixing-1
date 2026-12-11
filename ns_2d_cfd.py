@@ -3,6 +3,52 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve, splu
 
 
+def shear_from_dissipation(eps_w_kg, temp_k, params, viscosity_fn, iterations=55):
+    """Solve mu(gamma,T)*gamma**2 = rho*eps for monotone regularized rheology.
+
+    The result is a dissipation-equivalent *source* shear, not a resolved
+    strain-rate or a direct estimate of gap-scale shear.
+    """
+    eps = np.asarray(eps_w_kg, dtype=float)
+    temp = np.broadcast_to(np.asarray(temp_k, dtype=float), eps.shape)
+    if np.any(~np.isfinite(eps)) or np.any(eps < 0):
+        raise ValueError("Specific dissipation must be finite and nonnegative")
+    if np.any(~np.isfinite(temp)) or np.any(temp <= 0):
+        raise ValueError("Temperature must be positive and finite")
+    lo = np.zeros_like(eps)
+    hi = np.ones_like(eps)
+    target = params.rho * eps
+    for _ in range(70):
+        need = viscosity_fn(hi, temp, params) * hi**2 < target
+        if not np.any(need):
+            break
+        hi = np.where(need, hi*2, hi)
+    else:
+        raise ValueError("Could not bracket dissipation-equivalent shear")
+    for _ in range(iterations):
+        mid = 0.5*(lo+hi)
+        below = viscosity_fn(mid,temp,params)*mid**2 < target
+        lo = np.where(below,mid,lo)
+        hi = np.where(below,hi,mid)
+    return np.where(target > 0, 0.5*(lo+hi), 0.)
+
+
+def dead_zone_velocity_metrics(ur, uz, vtheta, volumes, cutoff):
+    """Same volume-weighted thresholds for NoZ and NS, no cavern blending."""
+    ur,uz,vtheta,volumes = [np.asarray(a,dtype=float) for a in (ur,uz,vtheta,volumes)]
+    if not (ur.shape == uz.shape == vtheta.shape == volumes.shape):
+        raise ValueError("Dead-zone field dimensions differ")
+    if np.any(volumes <= 0) or cutoff < 0:
+        raise ValueError("Invalid volume or velocity threshold")
+    w=volumes/volumes.sum()
+    merid=np.hypot(ur,uz)
+    total=np.hypot(merid,vtheta)
+    return {"low_total_pct": float(100*np.sum(w[total<cutoff])),
+            "low_meridional_pct": float(100*np.sum(w[merid<cutoff])),
+            "low_total_mask": total<cutoff,
+            "low_meridional_mask": merid<cutoff}
+
+
 def _build_psi_lu(r: np.ndarray, dr: float, dz: float, nx: int, nz: int):
     """Pre-factorizes the axisymmetric streamfunction Poisson operator once in CSC format."""
     ii, jj = np.meshgrid(np.arange(1, nx - 1), np.arange(1, nz - 1), indexing="ij")
@@ -690,7 +736,10 @@ def solve_2d_navier_stokes_cfd(
     ur_c, uz_c, vth_c = ur[1:-1, 1:-1], uz[1:-1, 1:-1], v_th[1:-1, 1:-1]
     vmag_c = np.sqrt(ur_c**2 + uz_c**2 + vth_c**2)
     dead_pct_ns = float(np.sum(w_bulk[vmag_c < p.v_dead_crit]) * 100.0)
-    gamma_eff_2d = np.sqrt(np.maximum(eps_ns_2d / np.maximum(nu_lam[1:-1, 1:-1], 1e-7), 0.0))
+    # Independent NS dissipation-field shear and common-source comparison shear.
+    gamma_eff_2d = shear_from_dissipation(eps_ns_2d, T_K[1:-1,1:-1], p, apparent_viscosity_fn)
+    gamma_source_consistent = shear_from_dissipation(eps_source_2d, T_K[1:-1,1:-1], p, apparent_viscosity_fn)
+    dead_metrics = dead_zone_velocity_metrics(ur_c, uz_c, vth_c, V_2d, p.v_dead_crit)
     torque_err_pct = abs(M_drag_tot - M_drive) / max(M_drive, 1e-9) * 100.0 if M_drive > 1e-9 else 0.0
 
     div_full = np.gradient(RR * ur, dr, axis=0) / r_safe + np.gradient(uz, dz, axis=1)
@@ -703,6 +752,9 @@ def solve_2d_navier_stokes_cfd(
         "psi": psi[1:-1, 1:-1], "omega": omega[1:-1, 1:-1],
         "gamma": gamma_mean[1:-1, 1:-1], "gamma_mean": gamma_mean[1:-1, 1:-1],
         "gamma_dissipation_equivalent": gamma_eff_2d,
+        "gamma_source_consistent": gamma_source_consistent,
+        "dead_zone_low_total_pct": dead_metrics["low_total_pct"],
+        "dead_zone_low_meridional_pct": dead_metrics["low_meridional_pct"],
         "eps_mag_source": eps_mag_2d, "eps_rs_source": eps_rs_2d,
         "eps_combined_source": eps_source_2d,
         "gamma_mag_source": np.sqrt(np.maximum(eps_mag_2d / np.maximum(nu_lam[1:-1, 1:-1], 1e-12), 0.0)),
@@ -717,7 +769,7 @@ def solve_2d_navier_stokes_cfd(
         "nu_ratio": (nu_t / np.maximum(nu_lam, 1e-9))[1:-1, 1:-1],
         "eps": eps_ns_2d, "T_C": T_C_2d,
         "h_vortex_m": h_prof, "H_v_ns_mm": H_v_ns_mm,
-        "dead_zone_pct": dead_pct_ns, "active_regime": active_regime,
+        "dead_zone_pct": dead_metrics["low_total_pct"], "active_regime": active_regime,
         "f_turb": f_turb, "res_hist": np.array(res_hist),
         "max_div": float(np.max(np.abs(div_check))),
         "power_err_pct": power_err_pct,
