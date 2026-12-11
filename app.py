@@ -35,7 +35,9 @@ from cad_cfd_bridge import (
     get_mag_preset,
 )
 from ns_2d_cfd import solve_2d_navier_stokes_cfd
+from mixing_extensions import rotor_stator_gap_estimate, mixing_time_from_field, power_rheology_dispersion
 from model_documentation import render_documentation_tab
+from equations_assumptions_tab import render_equations_assumptions_tab
 from verification_tests import render_verification_tab
 
 # --- Optional External GitHub Backends (Graceful Degradation) ---
@@ -759,11 +761,12 @@ def run_cached_ns_cfd(
     T_j_avg_C: float,
     flow_mode: str,
     n_iter: int,
+    operating_case: str = "Both mixers",
 ) -> dict:
     p = VisiMixExtendedParams(**p_dict)
     m = build_compartment_mesh(p)
     return solve_2d_navier_stokes_cfd(
-        p, m, diag_scalars, apparent_viscosity_vec, T_init_2d_C, t_end_s, T_j_avg_C, flow_mode, n_iter
+        p, m, diag_scalars, apparent_viscosity_vec, T_init_2d_C, t_end_s, T_j_avg_C, flow_mode, n_iter, operating_case=operating_case
     )
 
 
@@ -1693,7 +1696,7 @@ c6.metric(
     delta_color="normal" if diag["cavitation_margin_kPa"] > 15 else "inverse",
 )
 
-tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab_eq = st.tabs([
     "1. 3D CAD & OpenFOAM Export",
     "2. Live 2D Pseudo-CFD",
     "3. VisiMix + DLVO Report",
@@ -1703,6 +1706,7 @@ tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "7. 2D Navier-Stokes CFD",
     "8. Formulas & Discrepancy",
     "9. Automated 12-Test Suite",
+    "10. Equations & Assumptions",
 ])
 
 # ==============================================================================
@@ -2142,6 +2146,10 @@ with tab6:
     st.subheader(f"2D Navier-Stokes CFD ({n_r}×{n_z} Compartments) vs. Tab 2 Pseudo-CFD")
     st.caption("Coupled cylindrical Navier-Stokes (ψ–ω–v_θ) + Herschel-Bulkley viscosity + Laminar/Turbulent RANS + Transient 2D Energy at t = t_end.")
 
+    st.caption("Engineering 2.5D: solves an axisymmetric r-z flow with tangential swirl. "
+               "HSM discharge and unresolved rotor-stator shear are modeled as subgrid sources; "
+               "off-axis 3D structures are not resolved.")
+    operating_case = st.radio("Operating condition", ["Both mixers", "MAG only", "HSM only"], horizontal=True)
     nc1, nc2, nc3 = st.columns([1.4, 1.3, 1.0])
     ns_mode = nc1.selectbox("Navier-Stokes Turbulence Closure", ["Auto (Laminar / Turbulent RANS)", "Force Laminar (ν_t = 0)", "Force Turbulent (RANS Mixing-Length + Van Driest)"])
     cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
@@ -2151,11 +2159,108 @@ with tab6:
     T_j_avg_C = float(np.mean(y_arr[mesh["N_comp"], :]) - 273.15)
     diag_scalars = {
         k: float(diag[k])
-        for k in ["M_mag_Nm", "M_rs_Nm", "v_jet_mag", "v_jet_rs", "Re_mag", "Re_rs", "v_tip_mag", "v_tip_rs", "P_tot_W", "U_avg", "T_bulk_C"]
+        for k in ["M_mag_Nm", "M_rs_Nm", "P_mag_W", "P_rs_W", "v_jet_mag", "v_jet_rs", "Re_mag", "Re_rs", "v_tip_mag", "v_tip_rs", "P_tot_W", "U_avg", "T_bulk_C"]
     }
 
     with st.spinner(f"Solving 2D Axisymmetric Navier-Stokes ({ns_mode})..."):
-        ns = run_cached_ns_cfd(dataclasses.asdict(params), diag_scalars, t1_T, float(t_end_s), T_j_avg_C, ns_mode, ns_iters)
+        ns = run_cached_ns_cfd(dataclasses.asdict(params), diag_scalars, t1_T, float(t_end_s), T_j_avg_C, ns_mode, ns_iters, operating_case)
+
+    st.markdown("#### Rotor-stator gap: physics-based subgrid estimates")
+    st.caption("Couette estimate assumes a cylindrical rotating surface and stationary stator; "
+               "slot jets, tooth impacts, cavitation and gap-scale turbulence are not resolved.")
+    effective_hsm_rpm = params.N_rs_rpm if operating_case != "MAG only" else 0.0
+    gap_mu = float(apparent_viscosity_vec(np.array([max(np.pi * params.D_rs * effective_hsm_rpm / 60 / max(params.delta_gap, 1e-9), 1e-3)]),
+                                         np.array([float(np.mean(ns["T_C"])) + 273.15]), params)[0])
+    gap_model = rotor_stator_gap_estimate(params.D_rs, params.delta_gap, effective_hsm_rpm,
+                                          params.rho, gap_mu, ns["P_rs_gap_unresolved_W"], params.h_stator)
+    st.dataframe(pd.DataFrame([
+        {"Gap metric": "Rotor tip speed [m/s]", "Estimate": gap_model["tip_speed_m_s"]},
+        {"Gap metric": "Nominal Couette shear [1/s]", "Estimate": gap_model["couette_shear_s"]},
+        {"Gap metric": "Gap shear stress [Pa]", "Estimate": gap_model["shear_stress_pa"]},
+        {"Gap metric": "Power-equivalent gap shear [1/s]", "Estimate": gap_model["power_equivalent_shear_s"]},
+        {"Gap metric": "Couette viscous power demand [W]", "Estimate": gap_model["couette_gap_power_w"]},
+        {"Gap metric": "Assigned HSM gap power [W]", "Estimate": ns["P_rs_gap_unresolved_W"]},
+    ]), hide_index=True, use_container_width=True)
+    if gap_model["couette_gap_power_w"] and ns["P_rs_gap_unresolved_W"] > 0 and gap_model["couette_gap_power_w"] > 2*ns["P_rs_gap_unresolved_W"]:
+        st.warning("Nominal Couette power exceeds the assigned gap-power budget by more than 2x. "
+                   "Check gap dimensions, apparent viscosity, rotor wetted area and shaft-power assumptions.")
+
+    st.markdown("#### Mixing-time prediction: passive tracer")
+    st.caption("Conservative ring-cell advection/diffusion using the computed r-z velocity field. "
+               "A single initial tracer pulse is injected into a selected cell. "
+               "t95 means all compartments are within +/-5% of the final mean. "
+               "No fitted universal mixing-time constant is used.")
+    st.caption("Power-based turbulent dispersion uses local MAG + HSM dissipation, "
+               "Herschel-Bulkley viscosity, Reynolds damping and yield-stress damping. "
+               "The coefficient is an adjustable calibration parameter until measured tracer data are supplied.")
+    mc1, mc2, mc3 = st.columns(3)
+    with mc1:
+        dispersion_mode = st.selectbox("Dispersion model", ["Power + non-Newtonian rheology", "Manual effective diffusivity"])
+        c_disp = st.number_input("Power-to-dispersion coefficient", min_value=0.001,max_value=2.0,value=0.09,step=0.01)
+        sc_t = st.number_input("Turbulent Schmidt number",min_value=0.2,max_value=5.0,value=0.7,step=0.1)
+    with mc2:
+        mix_len_factor = st.slider("Mixing length / cell width",0.1,2.0,0.5,0.1)
+        d_manual = st.number_input("Manual D_eff [m²/s]",min_value=1e-10,max_value=0.1,value=1e-5,format="%.2e")
+        t_limit = st.number_input("Maximum mixing time [s]",min_value=10.0,max_value=7200.0,value=600.0,step=30.0)
+    with mc3:
+        inj_loc = st.selectbox("Tracer injection",["Bottom-center","Bottom-wall","Top-center","Top-wall"])
+        st.caption("Default dispersion constants are provisional, not calibrated to your equipment.")
+    mixing_length = mix_len_factor*min(mesh["R"]/n_r,mesh["H_liq"]/n_z)
+    disp = power_rheology_dispersion(ns["eps_combined_source"],ns["gamma_mean"],ns["T_C"]+273.15,
+             params.rho,params.tau_y_ref,params.K_ref,params.n_flow,params.E_a,params.T_ref,
+             mixing_length,sc_t,c_disp)
+    d_eff = disp["D_eff"] if dispersion_mode == "Power + non-Newtonian rheology" else d_manual
+    st.write(f"Predicted local apparent viscosity: {np.min(disp['mu_app']):.3g} to {np.max(disp['mu_app']):.3g} Pa.s; "
+             f"power-based D_eff: {np.min(disp['D_eff']):.2e} to {np.max(disp['D_eff']):.2e} m²/s")
+    if st.button("Calculate tracer mixing time", key="calc_mix_25d"):
+        inj_map={"Bottom-center":(0,0),"Bottom-wall":(n_r-1,0),
+                 "Top-center":(0,n_z-1),"Top-wall":(n_r-1,n_z-1)}
+        try:
+            tr = mixing_time_from_field(ns["ur"], ns["uz"],
+                                        np.asarray(mesh["V"][1:]).reshape((n_r,n_z)),
+                                        mesh["R"], mesh["H_liq"], d_eff,
+                                        max_time_s=t_limit, n_samples=70, injection=inj_map[inj_loc])
+            if tr["reached"]:
+                st.success(f"Estimated t95 = {tr['t_mix_s']:.1f} s (fixed 2.5D flow)")
+            else:
+                st.warning(f"t95 not reached within {t_limit:.0f} s. Do not report this as zero mixing time.")
+            st.write(f"Tracer mass conservation error: {tr['mass_error']:.2e}")
+            fig_mix, ax_mix = plt.subplots(figsize=(8,3.5))
+            ax_mix.plot(tr["times_s"], tr["max_relative_deviation"]*100, label="Maximum local deviation")
+            ax_mix.axhline(5, color="red", ls="--", label="5% threshold")
+            ax_mix.set(xlabel="Time [s]", ylabel="Deviation from final mean [%]")
+            ax_mix.legend(); st.pyplot(fig_mix); plt.close(fig_mix)
+            st.download_button("Download tracer mixing curve CSV",
+                pd.DataFrame({"time_s":tr["times_s"],"max_relative_deviation":tr["max_relative_deviation"],
+                              "coefficient_of_variation":tr["cv"]}).to_csv(index=False),
+                file_name="tracer_mixing_curve.csv",mime="text/csv")
+            if ns["max_div"] > 0.01:
+                st.warning("Velocity-field divergence is appreciable. Tracer transport conserves total tracer "
+                           "but a non-solenoidal input velocity can bias local concentrations and t95.")
+        except Exception as exc:
+            st.error(f"Tracer calculation could not complete: {exc}")
+
+    st.markdown("#### Approximate 3D-equivalent engineering diagnostics")
+    st.caption("These quantities are reconstructed from the axisymmetric velocity components "
+               "and are not independent 3D simulation results.")
+    volw = np.asarray(mesh["V"][1:]).reshape((n_r, n_z))
+    volw = volw / max(float(np.sum(volw)), 1e-12)
+    metrics = {
+        "Bulk RMS 3-component velocity [m/s]": float(np.sqrt(np.sum(volw * ns["v_mag"]**2))),
+        "Volume-average resolved shear [1/s]": float(np.sum(volw * ns["gamma_mean"])),
+        "Volume-average temperature [°C]": float(np.sum(volw * ns["T_C"])),
+        "Peak resolved shear [1/s]": float(np.max(ns["gamma_mean"])),
+        "Peak equivalent HSM bulk-source shear [1/s]": float(np.max(ns["gamma_rs_source"])),
+        "Peak equivalent MAG source shear [1/s]": float(np.max(ns["gamma_mag_source"])),
+        "Max continuity residual [1/s]": float(ns["max_div"]),
+        "Thermal power accounting error [%]": float(ns["power_err_pct"]),
+        "Torque accounting error [%]": float(ns["torque_err_pct"]),
+    }
+    st.dataframe(pd.DataFrame([{"Metric": k, "Predicted": v} for k,v in metrics.items()]),
+                 hide_index=True, use_container_width=True)
+    st.download_button("Download 2.5D engineering diagnostics CSV",
+                       pd.DataFrame([{"Metric": k, "Predicted": v} for k,v in metrics.items()]).to_csv(index=False),
+                       file_name="dual_mixer_25d_diagnostics.csv", mime="text/csv")
 
     st.info(
         f"**Active NS Closure:** {ns['active_regime']}  |  **Iterations:** {len(ns['res_hist'])}  |  "
@@ -2167,6 +2272,34 @@ with tab6:
     t1_eps = np.log10(np.maximum(diag["eps_zones"][1:].reshape((n_r, n_z)), 1e-6))
     ns_v, ns_T, ns_g = ns["v_mag"], ns["T_C"], ns["gamma"]
     ns_eps = np.log10(np.maximum(ns["eps"], 1e-6))
+
+    with st.expander("Mixer-resolved subgrid shear source attribution (MAG / HSM / combined)", expanded=True):
+        st.caption("Power-budget-derived equivalent shear proxies, not independently solved shear fields. "
+                   "The resolved velocity-gradient shear is a single coupled flow field; "
+                   "the rotor-stator gap contribution is unresolved in the tank grid.")
+        source_fields = [
+            ("Magnetic mixer source", ns["gamma_mag_source"]),
+            ("High-shear mixer bulk source", ns["gamma_rs_source"]),
+            ("Combined bulk source", ns["gamma_combined_source"]),
+        ]
+        fig_src, axs_src = plt.subplots(1, 3, figsize=(13, 4.2), constrained_layout=True)
+        src_max = max(float(np.max(field)) for _, field in source_fields)
+        for ax_src, (title_src, field_src) in zip(axs_src, source_fields):
+            im_src = ax_src.contourf(np.concatenate([-ns["r_int"][::-1], ns["r_int"]]) * 1000,
+                                      ns["z_int"] * 1000,
+                                      np.vstack([field_src[::-1, :], field_src]).T,
+                                      levels=np.linspace(0, max(src_max, 1e-6), 21), cmap="inferno")
+            ax_src.set_title(title_src)
+            ax_src.set_xlabel("r [mm]")
+            ax_src.set_ylabel("z [mm]")
+        fig_src.colorbar(im_src, ax=axs_src, label="Equivalent source shear [1/s]", shrink=0.8)
+        st.pyplot(fig_src)
+        plt.close(fig_src)
+        st.write(f"MAG source: {ns['P_mag_source_W']:.2f} W | HSM bulk source: "
+                 f"{ns['P_rs_bulk_source_W']:.2f} W | HSM unresolved gap: "
+                 f"{ns['P_rs_gap_unresolved_W']:.2f} W")
+        st.warning("Do not add MAG and HSM shear rates arithmetically. "
+                   "Only the modeled dissipation-source terms add; local shear fields interact nonlinearly.")
 
     is_ns_only = cmp_field == "NS Eddy Viscosity Ratio (ν_t / ν_lam)"
     fld_map = {
@@ -2228,9 +2361,16 @@ with tab6:
         im2 = ax_c[2].contourf(RR_m, ZZ_m, M_diff, levels=safe_contour_levels(M_diff, 22, -d_abs, d_abs), cmap="coolwarm")
         ax_c[2].set_ylim(0, y_top_lim)
         plt.colorbar(im2, ax=ax_c[2], label=f"NS − NoZ [{unit_c}]")
-        rel_l2 = float(np.linalg.norm(f_ns - f_t1) / max(np.linalg.norm(f_ns), 1e-6)) * 100.0
+        # Relative L2 of the spatial variation: absolute Kelvin/Celsius offsets
+        # must not conceal a mismatched temperature pattern.
+        cmp_ref, cmp_pred = np.asarray(f_t1, dtype=float), np.asarray(f_ns, dtype=float)
+        if cmp_field == "Temperature [°C]":
+            cmp_ref = cmp_ref - np.mean(cmp_ref)
+            cmp_pred = cmp_pred - np.mean(cmp_pred)
+        ref_norm = float(np.linalg.norm(cmp_ref))
+        rel_l2 = float(np.linalg.norm(cmp_pred - cmp_ref) / ref_norm * 100.0) if ref_norm > 1e-12 else float('nan')
         corr = float(np.corrcoef(f_t1.ravel(), f_ns.ravel())[0, 1]) if (np.std(f_t1) > 1e-9 and np.std(f_ns) > 1e-9) else np.nan
-        ax_c[2].set_title(f"Difference (NS − NoZ)\nRel L2 = {rel_l2:.1f}% | Corr r = {corr:.2f}")
+        ax_c[2].set_title(f"Difference (NS − NoZ)\n{'Anomaly L2' if cmp_field == 'Temperature [°C]' else 'Rel L2'} = {rel_l2:.1f}% | Corr r = {corr:.2f}")
         ax_c[2].set_xlabel("r [mm]")
 
     plt.tight_layout()
@@ -2306,3 +2446,7 @@ with tab8:
         },
         show_df,
     )
+
+# Dedicated model transparency tab
+with tab_eq:
+    render_equations_assumptions_tab(params, ns=ns)
