@@ -23,7 +23,7 @@ def _compute_live_discrepancy(m: dict, d: dict, ns: dict, t1_T: np.ndarray) -> d
 
     ns_v = ns["v_mag"]
     ns_T = ns["T_C"]
-    ns_g = ns["gamma"]
+    ns_g = ns["gamma_dissipation_equivalent"]
     ns_eps_log = np.log10(np.maximum(ns["eps"], 1e-6))
 
     def rel_pct(v_t1: float, v_ns: float, floor: float = 1e-6) -> float:
@@ -636,4 +636,3 @@ def render_documentation_tab(
             "3. **Tab 4 (PBE):** Authoritative for **finite-time Dv10/Dv50/Dv90 particle/droplet evolution**, and **Tab 5 (FD/PINN)** strictly for the **long-term (t → ∞) thermal ceiling**.\n"
             "4. Whenever Tab 1 and Tab 6 disagree by > 25% on a critical safety metric (dead zones, vortex depth, or peak temperature), design to the **more conservative value** and calibrate `Np_mag_turb` / `Np_rs_turb` with a 10-minute water-trial VFD power measurement."
         )
-
