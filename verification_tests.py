@@ -49,15 +49,15 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         C0 = np.zeros(N)
         C0[m["idx_top_wall"]] = p.V_total / m["V"][m["idx_top_wall"]]
         y0 = np.concatenate([T0, [p.T_j_in], C0])
-        sol = integrate_dae(y0, (0.0, t_end), np.linspace(0.0, t_end, 25), p, m, rtol=1e-3, atol=1e-5)
+        sol = integrate_dae(y0, (0.0, t_end), np.linspace(0.0, t_end, 25), p, m, rtol=1e-5, atol=1e-7)
         d = compute_diag(sol.t, sol.y, p, m)
         return m, sol, d
 
     def quick_ns(p, m, sol, d, mode="Auto (Laminar / Turbulent RANS)", n_iter=60):
         t1_T = (sol.y[1 : m["N_comp"], -1] - 273.15).reshape((p.n_r, p.n_z))
         Tj_avg = float(np.mean(sol.y[m["N_comp"], :]) - 273.15)
-        sc = {k: float(d[k]) for k in ["M_mag_Nm", "M_rs_Nm", "v_jet_mag", "v_jet_rs", "Re_mag", "Re_rs", "v_tip_mag", "v_tip_rs", "P_tot_W", "U_avg", "T_bulk_C"]}
-        return solve_2d_navier_stokes_cfd(p, m, sc, app_visc, t1_T, float(sol.t[-1]), Tj_avg, flow_mode=mode, n_iter=n_iter)
+        sc = {k: float(d[k]) for k in ["M_mag_Nm", "M_rs_Nm", "P_mag_W", "P_rs_W", "v_jet_mag", "v_jet_rs", "Re_mag", "Re_rs", "v_tip_mag", "v_tip_rs", "P_tot_W", "U_avg", "T_bulk_C"]}
+        return solve_2d_navier_stokes_cfd(p, m, sc, app_visc, t1_T, float(sol.t[-1]), Tj_avg, flow_mode=mode, n_iter=max(n_iter, 150), tol=1e-6, U_zones_2d=d.get('U_zones_2d'))
 
     def test_mesh_volumes():
         errs = []
