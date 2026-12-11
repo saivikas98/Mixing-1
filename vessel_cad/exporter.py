@@ -192,3 +192,4 @@ def build_openfoam_zip(result: BuildResult, include_step: bool = False) -> bytes
                     cq.exporters.export(shape, step_path)
                     zf.write(step_path, arcname=f"cad_step/{name}.step")
     return buf.getvalue()
+
