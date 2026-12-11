@@ -214,3 +214,4 @@ def build_full_openfoam_cfd_zip(result: BuildResult, cfd_p, include_step: bool =
                     cq.exporters.export(shape, step_path)
                     zf.write(step_path, arcname=f"cad_step/{name}.step")
     return buf.getvalue()
+
