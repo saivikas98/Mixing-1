@@ -390,3 +390,4 @@ def build_bottom_mixer_assembly(p: BottomMixerVesselParams) -> BuildResult:
     }
 
     return BuildResult(params=p, shapes=shapes, stl_parts=stl_parts, metadata=metadata)
+
