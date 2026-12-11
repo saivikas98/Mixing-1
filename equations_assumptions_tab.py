@@ -1,6 +1,14 @@
 """Transparent engineering-model equations and assumptions for the 2.5D simulator."""
 import streamlit as st
+import inspect
 import pandas as pd
+
+
+def _show_df(df):
+    if 'width' in inspect.signature(st.dataframe).parameters:
+        st.dataframe(df, hide_index=True, width='stretch')
+    else:
+        st.dataframe(df, hide_index=True, use_container_width=True)
 
 
 def render_equations_assumptions_tab(p, ns=None):
@@ -53,10 +61,10 @@ def render_equations_assumptions_tab(p, ns=None):
             ('Dispersion','Power/mixing-length closure with yield and Re damping','High','Tracer tests at multiple speeds and viscosities'),
             ('Mixing time','Fixed velocity field; 5% max local deviation criterion','High','Multi-location tracer tests'),
         ]
-        st.dataframe(pd.DataFrame(rows,columns=['Subsystem','Model assumption','Uncertainty','Recommended validation']),hide_index=True,use_container_width=True)
+        _show_df(pd.DataFrame(rows,columns=['Subsystem','Model assumption','Uncertainty','Recommended validation']))
         st.markdown('**Required numerical checks:** grid convergence, mass continuity, torque and energy residuals, nonnegative diffusivity, tracer conservation, sensitivity to gap fraction and turbulent-dispersion coefficient.')
         if ns is not None:
             values={k:ns.get(k) for k in ['operating_case','max_div','power_err_pct','torque_err_pct','P_mag_source_W','P_rs_bulk_source_W','P_rs_gap_unresolved_W'] if k in ns}
             st.subheader('Current run: available diagnostics')
-            st.dataframe(pd.DataFrame([{'Quantity':k,'Value':v} for k,v in values.items()]),hide_index=True,use_container_width=True)
+            _show_df(pd.DataFrame([{'Quantity':k,'Value':v} for k,v in values.items()]))
         st.error('Passing numerical source-accounting tests is NOT validation of velocity, local shear, temperature or mixing time. External reference data are required to quantify predictive accuracy.')
