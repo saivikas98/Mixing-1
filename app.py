@@ -34,7 +34,7 @@ from cad_cfd_bridge import (
     get_hs_preset,
     get_mag_preset,
 )
-from ns_2d_cfd import solve_2d_navier_stokes_cfd
+from ns_2d_cfd import solve_2d_navier_stokes_cfd, shear_from_dissipation, dead_zone_velocity_metrics
 from mixing_extensions import rotor_stator_gap_estimate, mixing_time_from_field, power_rheology_dispersion
 from model_documentation import render_documentation_tab
 from equations_assumptions_tab import render_equations_assumptions_tab
@@ -419,6 +419,11 @@ def solve_algebraic_state(T_zones: np.ndarray, T_j: float, p: VisiMixExtendedPar
         gamma_all[idx_mag] = gamma_mag if N_mag > 0 else 0.0
         mu = 0.5 * mu + 0.5 * apparent_viscosity_vec(gamma_all, T_zones, p)
 
+    # Remove inconsistent bulk MAG-cell override from the displayed NoZ field.
+    # Gap shear is a separate Couette estimate, not a bulk dissipation shear.
+    gamma_all = shear_from_dissipation(eps, T_zones, p, apparent_viscosity_vec)
+    gamma_all[0] = gamma_rs if N_rs > 0 else 0.0
+    mu = apparent_viscosity_vec(gamma_all, T_zones, p)
     upper_mask = m["z_cell"] >= 0.5 * H_liq
     T_upper = float(np.mean(T_zones[1:][upper_mask])) if np.any(upper_mask) else float(np.mean(T_zones[1:]))
     tau_y_up = p.tau_y_ref * np.exp(np.clip((p.E_a / 8.3144626) * (1.0 / max(T_upper, 250.0) - 1.0 / p.T_ref), -20.0, 20.0))
@@ -647,6 +652,9 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, m: dict)
 
     H_c = alg["H_c"]
     V_cav = min(0.25 * np.pi * (min(H_c / 0.45, p.T_tank) ** 2) * H_c, p.V_total)
+    dead_metrics_noz = dead_zone_velocity_metrics(vr_2d, vz_2d, v_theta_2d,
+                                                   V[1:].reshape((Nr,Nz)), p.v_dead_crit)
+    dead_zone_cavern_pct = max(0.0, (1.0 - V_cav / p.V_total) * 100.0) if p.tau_y_ref > 1e-4 else 0.0
     dead_zone_pct = max(
         max(0.0, (1.0 - V_cav / p.V_total) * 100.0) if p.tau_y_ref > 1e-4 else 0.0,
         float(np.sum(w_vol[v_zones < p.v_dead_crit]) * 100.0),
@@ -704,7 +712,10 @@ def compute_visimix_diagnostics(t_arr, y_arr, p: VisiMixExtendedParams, m: dict)
         "gamma_zones": gamma_z, "gamma_max": float(np.max(gamma_z)), "gamma_avg": gamma_avg, "gamma_wall": tau_wall / max(mu_wall_avg, 1e-4),
         "tau_max": float(np.max(tau_z)), "tau_avg": tau_avg, "tau_wall": tau_wall,
         "t_95_s": interp_blend(0.05), "t_99_s": interp_blend(0.01),
-        "dead_zone_pct": dead_zone_pct, "H_c_ratio": alg["cav_ratio"], "alpha_cav": alg["alpha_cav"],
+        "dead_zone_pct": dead_zone_pct,
+        "dead_zone_low_total_pct": dead_metrics_noz["low_total_pct"],
+        "dead_zone_low_meridional_pct": dead_metrics_noz["low_meridional_pct"],
+        "dead_zone_cavern_pct": dead_zone_cavern_pct, "H_c_ratio": alg["cav_ratio"], "alpha_cav": alg["alpha_cav"],
         "H_v_mm": H_v * 1000.0, "air_entrainment": air_entr,
         "regime_mag": cre(alg["Re_mag"]), "regime_rs": cre(alg["Re_rs"]),
         "mixing_type": (
@@ -2152,7 +2163,7 @@ with tab6:
     operating_case = st.radio("Operating condition", ["Both mixers", "MAG only", "HSM only"], horizontal=True)
     nc1, nc2, nc3 = st.columns([1.4, 1.3, 1.0])
     ns_mode = nc1.selectbox("Navier-Stokes Turbulence Closure", ["Auto (Laminar / Turbulent RANS)", "Force Laminar (ν_t = 0)", "Force Turbulent (RANS Mixing-Length + Van Driest)"])
-    cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "NS Resolved Shear (no NoZ counterpart) [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
+    cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "Common Source Shear (input consistency) [1/s]", "NS Resolved Shear (no NoZ counterpart) [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
     ns_iters = nc3.slider("NS Picard Iterations", 40, 220, 150, step=10)
 
     t1_T = (y_arr[1 : mesh["N_comp"], -1] - 273.15).reshape((n_r, n_z))
@@ -2275,12 +2286,16 @@ with tab6:
     # sqrt(2*S:S), the resolved velocity-gradient shear. Those quantities
     # must not be presented as like-for-like CFD results.
     ns_g = ns["gamma_dissipation_equivalent"]
+    ns_g_source = ns["gamma_source_consistent"]
     ns_g_resolved = ns["gamma_mean"]
     st.warning("Shear comparison uses dissipation-equivalent shear in BOTH models "
                "(sqrt(epsilon/nu)). This is a model-consistency comparison, NOT "
                "a resolved local shear comparison. The NS resolved strain-rate "
                "field is available separately. Large remaining differences "
                "indicate different dissipation distributions or viscosity fields.")
+    st.caption("The common-source option uses the same assigned MAG/HSM bulk power maps "
+               "and an implicit Herschel-Bulkley shear solution. It tests inputs, not independent NS physics. "
+               "The standard shear comparison uses independently redistributed NS bulk power.")
     ns_eps = np.log10(np.maximum(ns["eps"], 1e-6))
 
     with st.expander("Mixer-resolved subgrid shear source attribution (MAG / HSM / combined)", expanded=True):
@@ -2317,6 +2332,7 @@ with tab6:
         "Velocity Magnitude [m/s]": (t1_v, ns_v, "m/s", "plasma"),
         "Temperature [°C]": (t1_T, ns_T, "°C", "RdYlBu_r"),
         "Shear Rate [1/s]": (t1_g, ns_g, "1/s", "inferno"),
+        "Common Source Shear (input consistency) [1/s]": (t1_g, ns_g_source, "1/s", "inferno"),
         "NS Resolved Shear (no NoZ counterpart) [1/s]": (np.zeros_like(ns_g_resolved), ns_g_resolved, "1/s", "inferno"),
         "Energy Dissipation (log10 W/kg)": (t1_eps, ns_eps, "log10 W/kg", "magma"),
         "NS Eddy Viscosity Ratio (ν_t / ν_lam)": (np.zeros_like(ns["nu_ratio"]), ns["nu_ratio"], "ν_t / ν_lam", "viridis"),
@@ -2409,7 +2425,9 @@ with tab6:
             ("Max Bulk Temp at t_end [°C]", f"{np.max(t1_T):.2f}", f"{np.max(ns_T):.2f}"),
             ("Volume-Avg Dissipation-Equivalent Shear [1/s]", f"{np.sum(wb * t1_g):.1f}", f"{np.sum(wb * ns_g):.1f}"),
             ("Volume-Avg Resolved Strain Shear [1/s]", "N/A (NoZ has no resolved gradients)", f"{np.sum(wb * ns_g_resolved):.1f}"),
-            ("Dead Zone Volume [%]", f"{diag['dead_zone_pct']:.1f}%", f"{ns['dead_zone_pct']:.1f}%"),
+            ("Low Total-Speed Volume [%] (same threshold)", f"{diag['dead_zone_low_total_pct']:.1f}%", f"{ns['dead_zone_low_total_pct']:.1f}%"),
+            ("Low Circulation Volume [%] (r-z only)", f"{diag['dead_zone_low_meridional_pct']:.1f}%", f"{ns['dead_zone_low_meridional_pct']:.1f}%"),
+            ("NoZ Cavern Exclusion [%] (separate heuristic)", f"{diag['dead_zone_cavern_pct']:.1f}%", "N/A"),
             ("Free-Surface Vortex H_v [mm]", f"{diag['H_v_mm']:.1f}", f"{ns['H_v_ns_mm']:.1f}"),
             ("Max Eddy Viscosity (ν_t / ν)", "N/A (Correlation)", f"{np.max(ns['nu_ratio']):.1f}×"),
         ], columns=["Metric", "NoZ Pseudo-CFD", "2D Navier-Stokes"]), container=col_tbl)
