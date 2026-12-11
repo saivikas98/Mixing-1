@@ -1,0 +1,10 @@
+PASS: zero power, power monotonicity, yield damping, field diffusivity and tracer conservation
+PASS Couette shear, power estimate, conservative mixing, diffusion decay, and no-mixing case
+PASS MAG=0 W HSM=0 W power balance and source isolation
+PASS MAG=100 W HSM=0 W power balance and source isolation
+PASS MAG=0 W HSM=300 W power balance and source isolation
+PASS MAG=100 W HSM=300 W power balance and source isolation
+PASS MAG=1e-08 W HSM=1e-08 W power balance and source isolation
+PASS rigid-body rotation resolved shear approximately zero
+PASS invalid gap fraction rejected
+7/7 verification cases passed; external physics validation NOT performed
