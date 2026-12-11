@@ -2152,7 +2152,7 @@ with tab6:
     operating_case = st.radio("Operating condition", ["Both mixers", "MAG only", "HSM only"], horizontal=True)
     nc1, nc2, nc3 = st.columns([1.4, 1.3, 1.0])
     ns_mode = nc1.selectbox("Navier-Stokes Turbulence Closure", ["Auto (Laminar / Turbulent RANS)", "Force Laminar (ν_t = 0)", "Force Turbulent (RANS Mixing-Length + Van Driest)"])
-    cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
+    cmp_field = nc2.selectbox("Compare 2D CFD Field", ["Velocity Magnitude [m/s]", "Temperature [°C]", "Shear Rate [1/s]", "NS Resolved Shear (no NoZ counterpart) [1/s]", "Energy Dissipation (log10 W/kg)", "NS Eddy Viscosity Ratio (ν_t / ν_lam)"])
     ns_iters = nc3.slider("NS Picard Iterations", 40, 220, 150, step=10)
 
     t1_T = (y_arr[1 : mesh["N_comp"], -1] - 273.15).reshape((n_r, n_z))
@@ -2270,7 +2270,17 @@ with tab6:
 
     t1_v, t1_g = diag["v_mag_2d"], diag["gamma_zones"][1:].reshape((n_r, n_z))
     t1_eps = np.log10(np.maximum(diag["eps_zones"][1:].reshape((n_r, n_z)), 1e-6))
-    ns_v, ns_T, ns_g = ns["v_mag"], ns["T_C"], ns["gamma"]
+    ns_v, ns_T = ns["v_mag"], ns["T_C"]
+    # NoZ gamma is inferred from epsilon/nu, whereas NS["gamma"] is
+    # sqrt(2*S:S), the resolved velocity-gradient shear. Those quantities
+    # must not be presented as like-for-like CFD results.
+    ns_g = ns["gamma_dissipation_equivalent"]
+    ns_g_resolved = ns["gamma_mean"]
+    st.warning("Shear comparison uses dissipation-equivalent shear in BOTH models "
+               "(sqrt(epsilon/nu)). This is a model-consistency comparison, NOT "
+               "a resolved local shear comparison. The NS resolved strain-rate "
+               "field is available separately. Large remaining differences "
+               "indicate different dissipation distributions or viscosity fields.")
     ns_eps = np.log10(np.maximum(ns["eps"], 1e-6))
 
     with st.expander("Mixer-resolved subgrid shear source attribution (MAG / HSM / combined)", expanded=True):
@@ -2301,11 +2311,13 @@ with tab6:
         st.warning("Do not add MAG and HSM shear rates arithmetically. "
                    "Only the modeled dissipation-source terms add; local shear fields interact nonlinearly.")
 
-    is_ns_only = cmp_field == "NS Eddy Viscosity Ratio (ν_t / ν_lam)"
+    is_ns_only = cmp_field in ("NS Eddy Viscosity Ratio (ν_t / ν_lam)",
+                               "NS Resolved Shear (no NoZ counterpart) [1/s]")
     fld_map = {
         "Velocity Magnitude [m/s]": (t1_v, ns_v, "m/s", "plasma"),
         "Temperature [°C]": (t1_T, ns_T, "°C", "RdYlBu_r"),
         "Shear Rate [1/s]": (t1_g, ns_g, "1/s", "inferno"),
+        "NS Resolved Shear (no NoZ counterpart) [1/s]": (np.zeros_like(ns_g_resolved), ns_g_resolved, "1/s", "inferno"),
         "Energy Dissipation (log10 W/kg)": (t1_eps, ns_eps, "log10 W/kg", "magma"),
         "NS Eddy Viscosity Ratio (ν_t / ν_lam)": (np.zeros_like(ns["nu_ratio"]), ns["nu_ratio"], "ν_t / ν_lam", "viridis"),
     }
@@ -2395,7 +2407,8 @@ with tab6:
             ("Peak Swirl Velocity v_θ [m/s]", f"{diag['v_theta']:.3f}", f"{np.max(np.abs(ns['v_theta'])):.3f}"),
             ("Bulk Avg Temp at t_end [°C]", f"{np.sum(wb * t1_T):.2f}", f"{np.sum(wb * ns_T):.2f}"),
             ("Max Bulk Temp at t_end [°C]", f"{np.max(t1_T):.2f}", f"{np.max(ns_T):.2f}"),
-            ("Volume-Avg Shear Rate [1/s]", f"{np.sum(wb * t1_g):.1f}", f"{np.sum(wb * ns_g):.1f}"),
+            ("Volume-Avg Dissipation-Equivalent Shear [1/s]", f"{np.sum(wb * t1_g):.1f}", f"{np.sum(wb * ns_g):.1f}"),
+            ("Volume-Avg Resolved Strain Shear [1/s]", "N/A (NoZ has no resolved gradients)", f"{np.sum(wb * ns_g_resolved):.1f}"),
             ("Dead Zone Volume [%]", f"{diag['dead_zone_pct']:.1f}%", f"{ns['dead_zone_pct']:.1f}%"),
             ("Free-Surface Vortex H_v [mm]", f"{diag['H_v_mm']:.1f}", f"{ns['H_v_ns_mm']:.1f}"),
             ("Max Eddy Viscosity (ν_t / ν)", "N/A (Correlation)", f"{np.max(ns['nu_ratio']):.1f}×"),
