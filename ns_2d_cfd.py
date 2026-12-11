@@ -48,7 +48,7 @@ def _compute_mean_strain(
                 + 0.5 * (dvth_dr - v_th / r_safe) ** 2
                 + 0.5 * dvth_dz**2
             ),
-            1e-6,
+            0.0,
         )
     )
 
@@ -360,6 +360,37 @@ def _solve_ns_energy_fv(
     return T_vec.reshape((Nr, Nz))
 
 
+def compute_mixer_source_budget(p, m, diag_scalars):
+    """Separate MAG and HSM tank dissipation sources, conserving assigned power.
+
+    The HSM gap is a subgrid source and is not counted as tank bulk shear.
+    Returns W/kg arrays and power budget in W. No resolved-flow attribution is implied.
+    """
+    nr, nz = m["Nr"], m["Nz"]
+    volume = np.asarray(m["V"][1:], dtype=float).reshape(nr, nz)
+    if np.any(volume <= 0) or p.rho <= 0:
+        raise ValueError("Positive cell volumes and density are required")
+    mag_weights = np.asarray(m["w_mag_eps"], dtype=float).reshape(nr, nz)
+    hsm_weights = np.asarray(m["w_rs_eps"], dtype=float).reshape(nr, nz)
+    if np.any(mag_weights < 0) or np.any(hsm_weights < 0):
+        raise ValueError("Negative source weights are not physical")
+    mag_weights = mag_weights / max(float(mag_weights.sum()), 1e-30)
+    hsm_weights = hsm_weights / max(float(hsm_weights.sum()), 1e-30)
+    p_mag = max(float(diag_scalars.get("P_mag_W", 0.0)), 0.0)
+    p_hsm = max(float(diag_scalars.get("P_rs_W", 0.0)), 0.0)
+    gap_fraction = float(p.phi_rs_gap)
+    if not 0 <= gap_fraction <= 1:
+        raise ValueError("Rotor-stator gap fraction must be between 0 and 1")
+    p_gap = gap_fraction * p_hsm
+    p_hsm_bulk = p_hsm - p_gap
+    eps_mag = p_mag * mag_weights / (p.rho * volume)
+    eps_hsm = p_hsm_bulk * hsm_weights / (p.rho * volume)
+    return {"eps_mag": eps_mag, "eps_hsm": eps_hsm,
+            "eps_combined": eps_mag + eps_hsm, "P_mag_W": p_mag,
+            "P_hsm_bulk_W": p_hsm_bulk, "P_hsm_gap_W": p_gap,
+            "P_total_W": p_mag + p_hsm}
+
+
 def solve_2d_navier_stokes_cfd(
     p,
     m: dict,
@@ -372,6 +403,7 @@ def solve_2d_navier_stokes_cfd(
     n_iter: int = 150,
     U_zones_2d: np.ndarray = None,
     eps_noz_2d: np.ndarray = None,
+    operating_case: str = "Both mixers",
 ) -> dict:
     """
     Solves coupled 2D Axisymmetric Swirling Navier-Stokes (psi-omega + Conservative FV Angular Momentum L) +
@@ -379,6 +411,17 @@ def solve_2d_navier_stokes_cfd(
     Conservative Finite-Volume 2D Energy on an (N_r + 2) x (N_z + 2) node grid
     whose interior slice [1:-1, 1:-1] maps 1-to-1 onto Tab 2's (N_r x N_z) compartments.
     """
+    # Operating cases are applied consistently to all power, torque and jet inputs.
+    diag_scalars = dict(diag_scalars)
+    if operating_case not in ("Both mixers", "MAG only", "HSM only"):
+        raise ValueError("Unknown mixer operating case")
+    if operating_case == "MAG only":
+        for key in ("M_rs_Nm", "P_rs_W", "v_jet_rs", "v_tip_rs", "Re_rs"):
+            diag_scalars[key] = 0.0
+    elif operating_case == "HSM only":
+        for key in ("M_mag_Nm", "P_mag_W", "v_jet_mag", "v_tip_mag", "Re_mag"):
+            diag_scalars[key] = 0.0
+    diag_scalars["P_tot_W"] = diag_scalars.get("P_mag_W", 0.0) + diag_scalars.get("P_rs_W", 0.0)
     Nr, Nz = m["Nr"], m["Nz"]
     nx, nz = Nr + 2, Nz + 2
     R, H = float(m["R"]), float(m["H_liq"])
@@ -403,7 +446,8 @@ def solve_2d_navier_stokes_cfd(
     psi_lu = _build_psi_lu(r, dr, dz, nx, nz)
 
     # 1. Exact shaft torque distribution M_imp_2d [N*m] across bottom impeller sweep (sum == M_drive)
-    r_swirl_c = float(np.clip(max(0.55 * p.D_mag, 0.42 * R), 0.30 * R, 0.65 * R))
+    effective_d = p.D_rs if operating_case == "HSM only" else p.D_mag
+    r_swirl_c = float(np.clip(max(0.55 * effective_d, 0.42 * R), 0.30 * R, 0.65 * R))
     sig_r_swirl = max(0.30 * R, m["dr"])
     sig_z_swirl = max(0.22 * H, m["dz"])
     g_m = (
@@ -411,7 +455,11 @@ def solve_2d_navier_stokes_cfd(
         * np.exp(-((RR_int - r_swirl_c) / sig_r_swirl) ** 2)
         * (RR_int / R)
     )
-    M_drive = float(diag_scalars["M_mag_Nm"] + 0.30 * diag_scalars["M_rs_Nm"])
+    # The rotor-stator produces substantial internal counter-torque; its net
+    # tank-scale swirl transfer is uncertain. Expose this as a calibrated
+    # coupling factor, rather than pretending it is resolved by the 2D grid.
+    hsm_swirl_coupling = float(np.clip(getattr(p, "hsm_swirl_coupling", 0.30), 0.0, 1.0))
+    M_drive = float(diag_scalars["M_mag_Nm"] + hsm_swirl_coupling * diag_scalars["M_rs_Nm"])
     M_imp_2d = (M_drive / max(float(np.sum(g_m)), 1e-12)) * g_m if M_drive > 1e-9 else np.zeros((Nr, Nz))
 
     # 2. Bottom radial discharge jet f_r(r, z) -> negative df_r/dz drives outward-bottom / upward-wall loop
@@ -460,20 +508,20 @@ def solve_2d_navier_stokes_cfd(
     P_z0_W = min(p.phi_rs_gap * P_rs_W, P_tot)
     P_bulk_W = max(P_tot - P_z0_W, 0.0)
 
-    # Sub-grid impeller dissipation baseline for turbulent micro-shear thinning (zero when f_turb = 0)
-    eps_imp_field = np.zeros((nx, nz))
-    if eps_noz_2d is not None and eps_noz_2d.shape == (Nr, Nz):
-        eps_imp_field[1:-1, 1:-1] = eps_noz_2d
-    elif P_bulk_W > 1e-6:
-        w_mag_2d = m["w_mag_eps"].reshape((Nr, Nz))
-        w_rs_2d = m["w_rs_eps"].reshape((Nr, Nz))
-        P_mag_est = max(P_tot - P_rs_W, 0.0)
-        P_b_est = P_mag_est * w_mag_2d + (1.0 - p.phi_rs_gap) * P_rs_W * w_rs_2d
-        eps_imp_field[1:-1, 1:-1] = P_b_est / (p.rho * V_2d)
-    eps_imp_field[0, :] = eps_imp_field[1, :]
-    eps_imp_field[-1, :] = eps_imp_field[-2, :]
-    eps_imp_field[:, 0] = eps_imp_field[:, 1]
-    eps_imp_field[:, -1] = eps_imp_field[:, -2]
+    # Separate, power-conserving subgrid energy-source budgets.
+    # These are SOURCE-ATTRIBUTED shear proxies, not an additive decomposition
+    # of the resolved velocity-gradient tensor. The rotor-stator gap is a
+    # separate unresolved compartment and is not mapped onto the tank grid.
+    source_budget = compute_mixer_source_budget(p, m, diag_scalars)
+    eps_mag_2d = source_budget["eps_mag"]
+    eps_rs_2d = source_budget["eps_hsm"]
+    eps_source_2d = source_budget["eps_combined"]
+    P_mag_W = source_budget["P_mag_W"]
+    P_rs_bulk_W = source_budget["P_hsm_bulk_W"]
+    P_z0_W = source_budget["P_hsm_gap_W"]
+    P_bulk_W = P_mag_W + P_rs_bulk_W
+    P_tot = source_budget["P_total_W"]
+    eps_imp_field = np.pad(eps_source_2d, ((1, 1), (1, 1)), mode="edge")
 
     psi = np.zeros((nx, nz))
     omega = np.zeros((nx, nz))
@@ -653,7 +701,19 @@ def solve_2d_navier_stokes_cfd(
         "ur": ur_c, "uz": uz_c, "v_theta": vth_c,
         "v_mag": vmag_c, "v_merid": np.sqrt(ur_c**2 + uz_c**2),
         "psi": psi[1:-1, 1:-1], "omega": omega[1:-1, 1:-1],
-        "gamma": gamma_eff_2d, "gamma_mean": gamma_mean[1:-1, 1:-1],
+        "gamma": gamma_mean[1:-1, 1:-1], "gamma_mean": gamma_mean[1:-1, 1:-1],
+        "gamma_dissipation_equivalent": gamma_eff_2d,
+        "eps_mag_source": eps_mag_2d, "eps_rs_source": eps_rs_2d,
+        "eps_combined_source": eps_source_2d,
+        "gamma_mag_source": np.sqrt(np.maximum(eps_mag_2d / np.maximum(nu_lam[1:-1, 1:-1], 1e-12), 0.0)),
+        "gamma_rs_source": np.sqrt(np.maximum(eps_rs_2d / np.maximum(nu_lam[1:-1, 1:-1], 1e-12), 0.0)),
+        "gamma_combined_source": np.sqrt(np.maximum(eps_source_2d / np.maximum(nu_lam[1:-1, 1:-1], 1e-12), 0.0)),
+        "P_mag_source_W": P_mag_W, "P_rs_bulk_source_W": P_rs_bulk_W,
+        "P_rs_gap_unresolved_W": P_z0_W,
+        "operating_case": operating_case,
+        "hsm_swirl_coupling": hsm_swirl_coupling,
+        "velocity_components": "axisymmetric r,theta,z",
+        "model_fidelity": "2.5D axisymmetric engineering approximation; not resolved 3D CFD",
         "nu_ratio": (nu_t / np.maximum(nu_lam, 1e-9))[1:-1, 1:-1],
         "eps": eps_ns_2d, "T_C": T_C_2d,
         "h_vortex_m": h_prof, "H_v_ns_mm": H_v_ns_mm,
