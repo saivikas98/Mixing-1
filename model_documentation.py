@@ -636,3 +636,4 @@ def render_documentation_tab(
             "3. **Tab 4 (PBE):** Authoritative for **finite-time Dv10/Dv50/Dv90 particle/droplet evolution**, and **Tab 5 (FD/PINN)** strictly for the **long-term (t → ∞) thermal ceiling**.\n"
             "4. Whenever Tab 1 and Tab 6 disagree by > 25% on a critical safety metric (dead zones, vortex depth, or peak temperature), design to the **more conservative value** and calibrate `Np_mag_turb` / `Np_rs_turb` with a 10-minute water-trial VFD power measurement."
         )
+
