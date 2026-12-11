@@ -764,7 +764,7 @@ def run_cached_dae(p_dict: dict, t_end_s: float):
 
 
 @st.cache_data(show_spinner=False)
-def run_cached_ns_cfd(
+def run_cached_ns_cfd_rev3(
     p_dict: dict,
     diag_scalars: dict,
     T_init_2d_C: np.ndarray,
@@ -2174,7 +2174,7 @@ with tab6:
     }
 
     with st.spinner(f"Solving 2D Axisymmetric Navier-Stokes ({ns_mode})..."):
-        ns = run_cached_ns_cfd(dataclasses.asdict(params), diag_scalars, t1_T, float(t_end_s), T_j_avg_C, ns_mode, ns_iters, operating_case)
+        ns = run_cached_ns_cfd_rev3(dataclasses.asdict(params), diag_scalars, t1_T, float(t_end_s), T_j_avg_C, ns_mode, ns_iters, operating_case)
 
     st.markdown("#### Rotor-stator gap: physics-based subgrid estimates")
     st.caption("Couette estimate assumes a cylindrical rotating surface and stationary stator; "
@@ -2286,7 +2286,14 @@ with tab6:
     # sqrt(2*S:S), the resolved velocity-gradient shear. Those quantities
     # must not be presented as like-for-like CFD results.
     ns_g = ns["gamma_dissipation_equivalent"]
-    ns_g_source = ns["gamma_source_consistent"]
+    # Handle older cached solver payloads safely during rolling deployments.
+    if "gamma_source_consistent" in ns:
+        ns_g_source = ns["gamma_source_consistent"]
+    else:
+        st.warning("The NS result lacks the new common-source shear field. "
+                   "Replace ns_2d_cfd.py together with app.py and clear Streamlit cache. "
+                   "The common-source option is temporarily unavailable.")
+        ns_g_source = ns_g
     ns_g_resolved = ns["gamma_mean"]
     st.warning("Shear comparison uses dissipation-equivalent shear in BOTH models "
                "(sqrt(epsilon/nu)). This is a model-consistency comparison, NOT "
