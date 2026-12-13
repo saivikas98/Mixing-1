@@ -60,6 +60,7 @@ def render_equations_assumptions_tab(p, ns=None):
             ('Thermal','Assigned power dissipation and approximate jacket transfer','Medium to high','Temperature-rise and heat-loss experiments'),
             ('Dispersion','Power/mixing-length closure with yield and Re damping','High','Tracer tests at multiple speeds and viscosities'),
             ('Mixing time','Fixed velocity field; 5% max local deviation criterion','High','Multi-location tracer tests'),
+            ('2D x-y blade CFD (Tab 11)','Planar immersed-boundary blades/stator/baffles; no 3D axial u_z','Medium-high (planar only)','3D OpenFOAM MRF/AMI & PIV in impeller plane'),
         ]
         _show_df(pd.DataFrame(rows,columns=['Subsystem','Model assumption','Uncertainty','Recommended validation']))
         st.markdown('**Required numerical checks:** grid convergence, mass continuity, torque and energy residuals, nonnegative diffusivity, tracer conservation, sensitivity to gap fraction and turbulent-dispersion coefficient.')
