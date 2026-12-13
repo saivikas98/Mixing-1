@@ -13,11 +13,12 @@ from cad_cfd_bridge import (
     get_mag_preset,
 )
 from ns_2d_cfd import solve_2d_navier_stokes_cfd
+from blade_2d_xy_cfd import solve_2d_xy_blade_cfd
 
 
 def run_all_verification_tests(solvers: dict) -> tuple:
     """
-    Executes 15 automated physical conservation, circulation-direction, 1st-Law thermal,
+    Executes 16 automated physical conservation, circulation-direction, 1st-Law thermal,
     CAD-bridge, and edge-case stress tests across all solvers.
     """
     ParamsCls = solvers["ParamsCls"]
@@ -227,6 +228,32 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ok = max_vol_err < 3.0 and nu0_val > (p_visc.K_ref / p_visc.rho)
         return ok, f"All 50–300 L CAD presets valid (max vol err={max_vol_err:.1f}%) | nu0={nu0_val:.4f} > k={p_visc.K_ref/p_visc.rho:.4f}"
 
+    def test_blade_2d_xy_ibm():
+        cad_p = BottomMixerVesselParams()
+        p_xy = ParamsCls(n_r=4, n_z=6)
+        r_full = solve_2d_xy_blade_cfd(
+            cad_p, p_xy, app_visc, 25.0, grid_n=80, n_steps=45,
+            rotation_mode="Transient Rotating Blades (Moving IBM)",
+            domain_mode="Full Vessel (Dual Off-Center Mixers)",
+        )
+        r_zoom = solve_2d_xy_blade_cfd(
+            cad_p, p_xy, app_visc, 25.0, grid_n=128, n_steps=40,
+            rotation_mode="Transient Rotating Blades (Moving IBM)",
+            domain_mode="Zoom: High-Shear Rotor-Stator Head",
+        )
+        ok = (
+            r_full["max_div"] < 1e-10
+            and r_zoom["max_div"] < 1e-10
+            and r_full["noslip_err_pct"] < 3.0
+            and r_full["M_mag_per_m"] > 0.0
+            and r_zoom["M_hs_per_m"] > 0.0
+            and r_zoom["gap_cells"] >= 1.5
+        )
+        return ok, (
+            f"Full div={r_full['max_div']:.1e}, noslip={r_full['noslip_err_pct']:.2f}% | "
+            f"Zoom HS dx={r_zoom['dx_mm']:.2f}mm ({r_zoom['gap_cells']:.1f} gap cells), max γ̇={r_zoom['gamma_max_fluid']:.0f} s⁻¹"
+        )
+
     for label, fn in [
         ("1. Mesh Volume Conservation & 5 L V0 Clamp", test_mesh_volumes),
         ("2. Stokes Streamfunction Mass & Tracer Conservation", test_stokes_mass),
@@ -243,6 +270,7 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ("13. 2D NS Circulation Direction (Down Axis / Up Wall)", test_ns_circulation_direction),
         ("14. 2D NS FV vs NoZ 1st-Law Bulk Thermal Agreement", test_ns_vs_noz_thermal_1st_law),
         ("15. CAD-to-CFD 50–300 L Presets & OpenFOAM nu0 Non-Clipping", test_cad_presets_and_openfoam_nu0),
+        ("16. 2D x-y Blade-Resolved IBM CFD (div, No-Slip, Torque & Gap)", test_blade_2d_xy_ibm),
     ]:
         run_case(label, fn)
 
@@ -252,14 +280,14 @@ def run_all_verification_tests(solvers: dict) -> tuple:
 
 def render_verification_tab(solvers: dict, show_df_fn):
     """Renders Tab 9: One-Click Automated Bug, Edge-Case & Physics Verification Suite."""
-    st.subheader("Automated Bug Audit, Edge-Case Stress Tests & Physics Verification (15 Tests)")
+    st.subheader("Automated Bug Audit, Edge-Case Stress Tests & Physics Verification (16 Tests)")
     st.caption(
         "Runs live end-to-end tests across CAD presets, OpenFOAM dictionaries, DAE hydrodynamics, "
         "2D Navier–Stokes (Laminar & Turbulent, circulation direction, FV energy), PBE, and 2D FD thermal balance."
     )
 
-    if st.button("Run Full 15-Test Automated Bug & Physics Suite", type="primary"):
-        with st.spinner("Executing 15 automated numerical, conservation & CAD-CFD tests..."):
+    if st.button("Run Full 16-Test Automated Bug & Physics Suite", type="primary"):
+        with st.spinner("Executing 16 automated numerical, conservation & CAD-CFD tests..."):
             rows, n_pass, n_tot = run_all_verification_tests(solvers)
 
         if n_pass == n_tot:
@@ -270,4 +298,4 @@ def render_verification_tab(solvers: dict, show_df_fn):
         df = pd.DataFrame(rows, columns=["Test Case", "Status", "Measured Verification Detail", "Runtime"])
         show_df_fn(df)
     else:
-        st.info("Click the button above to execute all 15 runtime tests on this environment (~4–8 seconds).")
+        st.info("Click the button above to execute all 16 runtime tests on this environment (~4–8 seconds).")
