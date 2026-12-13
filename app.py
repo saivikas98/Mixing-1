@@ -35,6 +35,7 @@ from cad_cfd_bridge import (
     get_mag_preset,
 )
 from ns_2d_cfd import solve_2d_navier_stokes_cfd, shear_from_dissipation, dead_zone_velocity_metrics
+from blade_2d_xy_cfd import solve_2d_xy_blade_cfd, _build_static_masks, _build_rotating_mask_bbox
 from mixing_extensions import rotor_stator_gap_estimate, mixing_time_from_field, power_rheology_dispersion
 from model_documentation import render_documentation_tab
 from equations_assumptions_tab import render_equations_assumptions_tab
@@ -897,6 +898,36 @@ def run_cached_dae(
     return sol.t, sol.y, t_sub, np.array(mg), np.array(mb), np.array(sg), np.array(cv), diag, m_cache, ns
 
 
+@st.cache_data(show_spinner=False)
+def run_cached_blade_2d_xy(
+    cad_dict: dict,
+    cfd_dict: dict,
+    T_bulk_C: float,
+    grid_n: int,
+    n_steps: int,
+    rotation_mode: str,
+    domain_mode: str,
+    flow_mode: str,
+    operating_case: str,
+    Re_eff_hint: float,
+) -> dict:
+    cad_p = BottomMixerVesselParams(**cad_dict)
+    cfd_p = VisiMixExtendedParams(**cfd_dict)
+    return solve_2d_xy_blade_cfd(
+        cad_p=cad_p,
+        cfd_p=cfd_p,
+        apparent_viscosity_fn=apparent_viscosity_vec,
+        T_bulk_C=T_bulk_C,
+        grid_n=grid_n,
+        n_steps=n_steps,
+        rotation_mode=rotation_mode,
+        domain_mode=domain_mode,
+        flow_mode=flow_mode,
+        operating_case=operating_case,
+        Re_eff_hint=Re_eff_hint,
+    )
+
+
 # ==============================================================================
 # 4. LIVE 2D PSEUDO-CFD SVG RENDERER (WITH VOLUME-CONSERVING RANKINE VORTEX)
 # ==============================================================================
@@ -1491,7 +1522,7 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
     hx, hy = cad_p.hs_xy()
     return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v6.0)",
+        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v7.0)",
         "=" * 78,
         f"CAD    : {cad_p.mag_model_name} ({cad_p.mag_blade_style}) + {cad_p.hs_model_name} | Head={cad_p.bottom_type}",
         f"Origins: Mag=({mx*1000:.0f}, {my*1000:.0f}) mm | HS=({hx*1000:.0f}, {hy*1000:.0f}) mm",
@@ -1513,7 +1544,7 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
 # 8. STREAMLIT CAD + CFD UNIFIED SESSION STATE & SIDEBAR
 # ==============================================================================
 st.set_page_config(page_title="NovAseptic + IKA UTE: 3D CAD & Multi-Physics CFD", layout="wide")
-st.title("NovAseptic® GMP & IKA UTE: Unified 3D CAD + Multi-Physics CFD (v6.0)")
+st.title("NovAseptic® GMP & IKA UTE: Unified 3D CAD + Multi-Physics CFD (v7.0)")
 st.caption(
     "Single-Source 3D B-Rep CAD (OpenFOAM STLs/STEP) • 385-Compartment Pseudo-CFD DAE • "
     "2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • VisiMix + DLVO • GP-UQ Scale-Up • PBE • 2D PINN"
@@ -1862,7 +1893,7 @@ c6.metric(
     delta_color="normal" if diag["cavitation_margin_kPa"] > 15 else "inverse",
 )
 
-tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab_eq = st.tabs([
+tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab_eq, tab_xy = st.tabs([
     "1. 3D CAD & OpenFOAM Export",
     "2. Live 2D Pseudo-CFD",
     "3. VisiMix + DLVO Report",
@@ -1871,8 +1902,9 @@ tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab_eq = st.tabs([
     "6. 2D PINN & V&V Gates",
     "7. 2D Navier-Stokes CFD",
     "8. Formulas & Discrepancy",
-    "9. Automated 15-Test Suite",
+    "9. Automated 16-Test Suite",
     "10. Equations & Assumptions",
+    "11. 2D x-y Blade-Resolved CFD",
 ])
 
 # ==============================================================================
@@ -2315,7 +2347,7 @@ with tab6:
     st.caption("Engineering 2.5D: solves an axisymmetric r-z flow with tangential swirl. "
                "HSM discharge and unresolved rotor-stator shear are modeled as subgrid sources; "
                "off-axis 3D structures are not resolved.")
-    st.caption(f"**Active Coupling:** {coupling_mode}  |  **Operating Case:** {operating_case}  |  **Closure:** {ns_mode}")
+    st.caption(f"**Active Coupling:** {coupling_mode}  |  **Operating Case:** {operating_case}  |  **Closure:** {ns_mode}  |  *Tip: Open **Tab 11 (2D x-y Blade-Resolved CFD)** to solve directly on meshed rotating blades, stator slots & wall baffles.*")
     cmp_field = st.selectbox(
         "Compare 2D CFD Field",
         [
@@ -2647,3 +2679,291 @@ with tab8:
 # Dedicated model transparency tab
 with tab_eq:
     render_equations_assumptions_tab(params, ns=ns)
+
+
+# ==============================================================================
+# TAB 11: 2D HORIZONTAL (x-y) BLADE-RESOLVED IMMERSED-BOUNDARY CFD
+# ==============================================================================
+with tab_xy:
+    st.subheader("2D Horizontal (x-y) Blade-Resolved CFD — Meshed Rotating Blades, Stator Slots & Baffles")
+    st.caption(
+        "Directly resolves the actual rotating NovAseptic blades, rotating IKA UTE toothed rotor, "
+        "stationary slotted stator cage, off-center shaft coordinates, circular tank wall, and wall baffles "
+        "using Volume-Penalized Immersed-Boundary Navier-Stokes + Herschel-Bulkley + 2D Smagorinsky LES "
+        "with exact DCT-II incompressible pressure projection (max |∇·u| ~ 1e-12 s⁻¹)."
+    )
+    st.info(
+        "**2D Planar Scope:** Captures real blade wakes, stator-slot shear jets, baffle wakes, and "
+        "off-center dual-mixer interference in the horizontal impeller plane. It does **not** resolve "
+        "3D vertical axial pumping ($u_z$) from blade pitch angle — pair with **Tab 7 (2.5D r-z)** for "
+        "axial turnover or **Tab 1 (3D OpenFOAM MRF)** for full 3D blade-resolved CFD."
+    )
+
+    xc1, xc2, xc3, xc4 = st.columns([1.4, 1.4, 0.9, 1.0])
+    xy_domain = xc1.selectbox(
+        "Blade-Resolved Domain",
+        [
+            "Full Vessel (Dual Off-Center Mixers)",
+            "Zoom: High-Shear Rotor-Stator Head",
+            "Zoom: NovAseptic Magnetic Head",
+        ],
+        key="xy_domain",
+    )
+    xy_rot_mode = xc2.selectbox(
+        "Blade Rotation Method",
+        [
+            "Transient Rotating Blades (Moving IBM)",
+            "Frozen Rotor Snapshot (Instantaneous)",
+        ],
+        key="xy_rot_mode",
+    )
+    xy_grid_n = xc3.select_slider("Grid (N × N)", options=[96, 128, 160, 192], value=128, key="xy_grid_n")
+    xy_steps = xc4.slider("Time Steps", 60, 320, 160, step=20, key="xy_steps")
+
+    xb1, xb2, xb3, xb4 = st.columns([1.3, 1.2, 0.9, 0.9])
+    xy_field = xb1.selectbox(
+        "2D Field to Display",
+        [
+            "Velocity Magnitude [m/s]",
+            "Vorticity ω_z [1/s]",
+            "Resolved Shear Rate γ̇_xy [1/s]",
+            "Gauge Pressure [Pa]",
+            "Apparent Viscosity [cP]",
+            "Eddy Viscosity Ratio (ν_t / ν_lam)",
+            "Solid Mesh / Immersed Boundary Map",
+        ],
+        key="xy_field",
+    )
+    xy_auto = xb2.checkbox("Auto-solve on parameter change", value=False, key="xy_auto")
+    xy_show_vec = xb3.checkbox("Velocity Vectors", value=True, key="xy_vec")
+    xy_show_stream = xb4.checkbox("Streamlines", value=False, key="xy_stream")
+
+    run_xy_click = st.button("Solve 2D x-y Blade-Resolved Navier-Stokes CFD", type="primary", key="run_xy_btn", **btn_width_kw())
+
+    xy_Re_hint = max(float(diag["Re_mag"]), 0.35 * float(diag["Re_rs"]))
+    xy_sig = (
+        cad_params.cache_key(),
+        dataclasses.asdict(params),
+        round(float(diag["T_bulk_C"]), 2),
+        int(xy_grid_n),
+        int(xy_steps),
+        xy_rot_mode,
+        xy_domain,
+        ns_mode,
+        operating_case,
+    )
+
+    if run_xy_click or xy_auto:
+        with st.spinner(f"Solving {xy_grid_n}×{xy_grid_n} 2D x-y blade-resolved Navier-Stokes ({xy_steps} steps)..."):
+            xy_res = run_cached_blade_2d_xy(
+                dataclasses.asdict(cad_params),
+                dataclasses.asdict(params),
+                float(diag["T_bulk_C"]),
+                int(xy_grid_n),
+                int(xy_steps),
+                xy_rot_mode,
+                xy_domain,
+                ns_mode,
+                operating_case,
+                xy_Re_hint,
+            )
+            st.session_state["xy_blade_res"] = xy_res
+            st.session_state["xy_blade_sig"] = xy_sig
+
+    xy_res = st.session_state.get("xy_blade_res")
+    xy_stale = (xy_res is not None) and (st.session_state.get("xy_blade_sig") != xy_sig)
+
+    if xy_res is None:
+        # Instant lightweight geometry/mesh preview before first solve
+        st.info("Click **Solve 2D x-y Blade-Resolved Navier-Stokes CFD** above (~2–5 s) to compute the blade-resolved flow field. Below is your live 2D x-y blade, stator & baffle mesh preview.")
+        prev_n = 128
+        R_tk = 0.5 * float(cad_params.T)
+        mx_p, my_p = cad_params.mag_xy()
+        hx_p, hy_p = cad_params.hs_xy()
+        if xy_domain == "Zoom: High-Shear Rotor-Stator Head" and cad_params.enable_hs:
+            Lh_p, cx_p, cy_p = 0.5 * cad_params.hs_stator_od() * 1.65, hx_p, hy_p
+            hm_p, hh_p, nb_p = False, True, 0
+        elif xy_domain == "Zoom: NovAseptic Magnetic Head" and cad_params.enable_mag:
+            Lh_p, cx_p, cy_p = 0.5 * float(cad_params.mag_D) * 1.85, mx_p, my_p
+            hm_p, hh_p, nb_p = True, False, 0
+        else:
+            Lh_p, cx_p, cy_p = R_tk * 1.04, 0.0, 0.0
+            hm_p, hh_p, nb_p = bool(cad_params.enable_mag), bool(cad_params.enable_hs), int(params.n_baffles)
+        dx_p = (2.0 * Lh_p) / prev_n
+        xp = np.linspace(cx_p - Lh_p + 0.5 * dx_p, cx_p + Lh_p - 0.5 * dx_p, prev_n)
+        yp = np.linspace(cy_p - Lh_p + 0.5 * dx_p, cy_p + Lh_p - 0.5 * dx_p, prev_n)
+        Xp, Yp = np.meshgrid(xp, yp, indexing="ij")
+        _, cw_p, cb_p, cs_p, ge_p, _, _ = _build_static_masks(
+            Xp, Yp, R_tk, nb_p, float(params.baffle_width_ratio),
+            hh_p, hx_p, hy_p, float(cad_params.hs_d_rotor), float(cad_params.hs_gap),
+            float(cad_params.hs_stator_thick), int(cad_params.hs_n_stator_slots), float(cad_params.hs_slot_ratio), dx_p,
+        )
+        cm_p = _build_rotating_mask_bbox(
+            Xp, Yp, mx_p, my_p, 0.5 * float(cad_params.mag_d_hub), 0.5 * float(cad_params.mag_D),
+            int(cad_params.mag_n_blades), float(cad_params.mag_t_blade), str(cad_params.mag_blade_style), 0.0, dx_p,
+        ) if hm_p else np.zeros_like(Xp)
+        chr_p = _build_rotating_mask_bbox(
+            Xp, Yp, hx_p, hy_p, 0.26 * float(cad_params.hs_d_rotor), 0.5 * float(cad_params.hs_d_rotor),
+            int(cad_params.hs_n_rotor_blades), float(cad_params.hs_t_rotor_blade), "flat_pitched", 0.0, dx_p,
+        ) if hh_p else np.zeros_like(Xp)
+
+        fig_pr, ax_pr = plt.subplots(figsize=(6.2, 5.8))
+        Xp_mm, Yp_mm = Xp * 1000.0, Yp * 1000.0
+        bg_p = np.where(cw_p < 0.5, 0.0, 1.0)
+        ax_pr.contourf(Xp_mm, Yp_mm, bg_p, levels=[-0.5, 0.5, 1.5], colors=["#eff6ff", "#cbd5e1"])
+        if np.any(cb_p > 0.5):
+            ax_pr.contourf(Xp_mm, Yp_mm, cb_p, levels=[0.5, 1.5], colors=["#475569"])
+        if np.any(cs_p > 0.5):
+            ax_pr.contourf(Xp_mm, Yp_mm, cs_p, levels=[0.5, 1.5], colors=["#1e293b"])
+        if np.any(cm_p > 0.5):
+            ax_pr.contourf(Xp_mm, Yp_mm, cm_p, levels=[0.5, 1.5], colors=["#0284c7"])
+        if np.any(chr_p > 0.5):
+            ax_pr.contourf(Xp_mm, Yp_mm, chr_p, levels=[0.5, 1.5], colors=["#d97706"])
+        ax_pr.set_aspect("equal")
+        ax_pr.set_xlabel("x [mm]")
+        ax_pr.set_ylabel("y [mm]")
+        ax_pr.set_title(f"2D x-y Blade/Stator Mesh Preview ({xy_domain})\nΔx = {dx_p*1000:.2f} mm | Mag: Blue | HS Rotor: Gold | Stator: Dark")
+        ax_pr.grid(True, alpha=0.25)
+        st.pyplot(fig_pr)
+        plt.close(fig_pr)
+    else:
+        if xy_stale:
+            st.warning("Sidebar or Tab 11 settings changed since the last 2D x-y solve. Click **Solve 2D x-y Blade-Resolved Navier-Stokes CFD** to refresh.")
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Cell Size Δx", f"{xy_res['dx_mm']:.2f} mm", delta=f"{xy_res['grid_n']}×{xy_res['grid_n']} MAC")
+        m2.metric("max |∇·u|", f"{xy_res['max_div']:.2e} s⁻¹", delta="Exact DCT" if xy_res["max_div"] < 1e-9 else "Check")
+        m3.metric("Blade No-Slip Err", f"{xy_res['noslip_err_pct']:.2f}%", delta="Brinkman IBM")
+        m4.metric("Peak Fluid Speed", f"{xy_res['v_max_fluid']:.2f} m/s", delta=f"Avg {xy_res['v_avg_fluid']:.2f} m/s")
+        m5.metric("Peak Resolved Shear", f"{xy_res['gamma_max_fluid']:.0f} s⁻¹", delta=f"Avg {xy_res['gamma_avg_fluid']:.1f} s⁻¹")
+        m6.metric("2D Planar Dead Zone", f"{xy_res['dead_zone_pct']:.1f}%", delta=f"t = {xy_res['t_sim_s']*1000:.1f} ms")
+
+        if xy_res["gap_cells"] > 0 and xy_res["gap_resolved_mm"] > 1.05 * xy_res["gap_nominal_mm"]:
+            st.info(
+                f"Full-vessel cell size (Δx = {xy_res['dx_mm']:.2f} mm) widens the modeled rotor-stator clearance "
+                f"from {xy_res['gap_nominal_mm']:.2f} mm to {xy_res['gap_resolved_mm']:.2f} mm ({xy_res['gap_cells']:.1f} cells). "
+                "Switch **Blade-Resolved Domain** to **Zoom: High-Shear Rotor-Stator Head** (160×160 or 192×192) to resolve the exact physical gap with > 2 cells."
+            )
+
+        col_plot, col_diag = st.columns([1.55, 1.0])
+        X_mm, Y_mm = np.meshgrid(xy_res["x_mm"], xy_res["y_mm"], indexing="ij")
+        wall_mask = xy_res["chi_wall"] >= 0.5
+
+        xy_map = {
+            "Velocity Magnitude [m/s]": (xy_res["v_mag"], "m/s", "plasma", False),
+            "Vorticity ω_z [1/s]": (xy_res["omega_z"], "1/s", "RdBu_r", True),
+            "Resolved Shear Rate γ̇_xy [1/s]": (xy_res["gamma_xy"], "1/s", "inferno", False),
+            "Gauge Pressure [Pa]": (xy_res["p_pa"], "Pa", "coolwarm", True),
+            "Apparent Viscosity [cP]": (xy_res["mu_pa_s"] * 1000.0, "cP", "viridis", False),
+            "Eddy Viscosity Ratio (ν_t / ν_lam)": (xy_res["nu_ratio"], "ν_t / ν_lam", "magma", False),
+            "Solid Mesh / Immersed Boundary Map": (xy_res["chi_tot"], "Solid Fraction χ", "Greys", False),
+        }
+        f_xy, u_xy, cm_xy, sym_xy = xy_map[xy_field]
+
+        with col_plot:
+            fig_xy, ax_xy = plt.subplots(figsize=(7.6, 6.8))
+            f_plot = np.ma.array(f_xy, mask=wall_mask) if xy_field != "Solid Mesh / Immersed Boundary Map" else f_xy
+            if sym_xy:
+                fl_vals = f_xy[~wall_mask]
+                vmax_s = max(float(np.percentile(np.abs(fl_vals), 99.0)) if len(fl_vals) > 0 else 1.0, 1e-4)
+                lvls = safe_contour_levels(f_xy, 24, -vmax_s, vmax_s)
+            else:
+                fl_vals = f_xy[~wall_mask] if xy_field != "Solid Mesh / Immersed Boundary Map" else f_xy.ravel()
+                vmin_s = float(np.min(fl_vals)) if len(fl_vals) > 0 else 0.0
+                vmax_s = float(np.percentile(fl_vals, 99.5)) if len(fl_vals) > 0 else 1.0
+                lvls = safe_contour_levels(f_xy, 24, vmin_s, max(vmax_s, vmin_s + 1e-4))
+
+            ax_xy.set_facecolor("#cbd5e1")
+            im_xy = ax_xy.contourf(X_mm, Y_mm, f_plot, levels=lvls, cmap=cm_xy, extend="both")
+            plt.colorbar(im_xy, ax=ax_xy, label=u_xy, fraction=0.046, pad=0.04)
+
+            # Overlay solid hardware masks clearly
+            if np.any(xy_res["chi_baff"] > 0.5):
+                ax_xy.contourf(X_mm, Y_mm, xy_res["chi_baff"], levels=[0.5, 1.5], colors=["#334155"])
+            if np.any(xy_res["chi_hs_stat"] > 0.5):
+                ax_xy.contourf(X_mm, Y_mm, xy_res["chi_hs_stat"], levels=[0.5, 1.5], colors=["#0f172a"])
+            if np.any(xy_res["chi_mag"] > 0.5):
+                ax_xy.contourf(X_mm, Y_mm, xy_res["chi_mag"], levels=[0.5, 1.5], colors=["#e2e8f0"])
+                ax_xy.contour(X_mm, Y_mm, xy_res["chi_mag"], levels=[0.5], colors=["#0284c7"], linewidths=1.0)
+            if np.any(xy_res["chi_hs_rot"] > 0.5):
+                ax_xy.contourf(X_mm, Y_mm, xy_res["chi_hs_rot"], levels=[0.5, 1.5], colors=["#fde047"])
+                ax_xy.contour(X_mm, Y_mm, xy_res["chi_hs_rot"], levels=[0.5], colors=["#854d0e"], linewidths=0.8)
+
+            # Vessel circle outline
+            th_c = np.linspace(0.0, 2.0 * np.pi, 200)
+            ax_xy.plot(0.5 * cad_params.T * 1000.0 * np.cos(th_c), 0.5 * cad_params.T * 1000.0 * np.sin(th_c), color="#0f172a", lw=2.0)
+
+            if xy_show_vec and xy_res["v_max_fluid"] > 1e-6:
+                st_q = max(1, xy_res["grid_n"] // 22)
+                u_q = np.where(xy_res["fluid_mask"], xy_res["u"], np.nan)
+                v_q = np.where(xy_res["fluid_mask"], xy_res["v"], np.nan)
+                ax_xy.quiver(X_mm[::st_q, ::st_q], Y_mm[::st_q, ::st_q], u_q[::st_q, ::st_q], v_q[::st_q, ::st_q], color="white", alpha=0.85, scale=None)
+
+            if xy_show_stream and xy_res["v_max_fluid"] > 1e-6:
+                ax_xy.streamplot(
+                    xy_res["x_mm"], xy_res["y_mm"],
+                    np.where(xy_res["fluid_mask"], xy_res["u"], 0.0).T,
+                    np.where(xy_res["fluid_mask"], xy_res["v"], 0.0).T,
+                    color="white", density=1.3, linewidth=0.75, arrowsize=0.8,
+                )
+
+            ax_xy.set_xlim(float(xy_res["x_mm"][0]), float(xy_res["x_mm"][-1]))
+            ax_xy.set_ylim(float(xy_res["y_mm"][0]), float(xy_res["y_mm"][-1]))
+            ax_xy.set_aspect("equal")
+            ax_xy.set_xlabel("x [mm]")
+            ax_xy.set_ylabel("y [mm]")
+            ax_xy.set_title(
+                f"2D x-y Blade-Resolved CFD: {xy_field}\n"
+                f"{xy_res['domain_mode']} | {xy_res['active_closure']}"
+            )
+            plt.tight_layout()
+            st.pyplot(fig_xy)
+            buf_xy = io.BytesIO()
+            fig_xy.savefig(buf_xy, format="png", dpi=200, bbox_inches="tight")
+            plt.close(fig_xy)
+            st.download_button(
+                "Download 2D x-y Blade-Resolved CFD Image (.png)",
+                buf_xy.getvalue(),
+                f"blade_2d_xy_cfd_{xy_res['grid_n']}x{xy_res['grid_n']}.png",
+                "image/png",
+            )
+
+        with col_diag:
+            st.markdown("#### Blade-Resolved Hydrodynamic Diagnostics")
+            xy_diag_rows = [
+                ("Active Operating Case", xy_res["operating_case"]),
+                ("Rotation Mode", xy_res["rotation_mode"].split(" (")[0]),
+                ("Simulated Time / dt", f"{xy_res['t_sim_s']*1000:.2f} ms (dt = {xy_res['dt_s']*1e6:.0f} μs)"),
+                ("Impeller Revolutions (Mag / HS)", f"{xy_res['mag_revs']:.3f} / {xy_res['hs_revs']:.2f} rev"),
+                ("Resolved HS Gap (Nominal / Grid)", f"{xy_res['gap_nominal_mm']:.2f} / {xy_res['gap_resolved_mm']:.2f} mm ({xy_res['gap_cells']:.1f} cells)"),
+                ("Mag Blade Torque / 2D Power Est.", f"{xy_res['M_mag_per_m']:.2f} N·m/m  |  {xy_res['P_mag_2d_W']:.1f} W"),
+                ("HS Rotor Torque / 2D Power Est.", f"{xy_res['M_hs_per_m']:.2f} N·m/m  |  {xy_res['P_hs_2d_W']:.1f} W"),
+                ("Tab 2 Empirical 3D Power (Mag / HS)", f"{diag['P_mag_W']:.1f} W  |  {diag['P_rs_W']:.1f} W"),
+                ("Max Continuity Residual |∇·u|", f"{xy_res['max_div']:.2e} s⁻¹"),
+                ("Blade Solid No-Slip Error", f"{xy_res['noslip_err_pct']:.2f}%"),
+            ]
+            xy_diag_df = pd.DataFrame(xy_diag_rows, columns=["2D x-y Metric", "Value"])
+            show_df(xy_diag_df, container=col_diag)
+            st.download_button(
+                "Download 2D x-y Blade Diagnostics (.csv)",
+                xy_diag_df.to_csv(index=False),
+                f"blade_2d_xy_diagnostics_{xy_res['grid_n']}.csv",
+                "text/csv",
+            )
+
+            st.markdown("#### Transient Blade Torque & Kinetic Energy")
+            fig_th, (ax_t1, ax_t2) = plt.subplots(2, 1, figsize=(5.4, 4.4), sharex=True)
+            ax_t1.plot(xy_res["t_hist_ms"], xy_res["M_mag_hist"], "-b", lw=1.6, label="Mag Torque/m [N·m/m]")
+            ax_t1.plot(xy_res["t_hist_ms"], xy_res["M_hs_hist"], "-r", lw=1.6, label="HS Torque/m [N·m/m]")
+            ax_t1.set_ylabel("Torque/m")
+            ax_t1.legend(fontsize=7.5)
+            ax_t1.grid(True, alpha=0.3)
+
+            ax_t2.plot(xy_res["t_hist_ms"], xy_res["ke_hist"], "-g", lw=1.6, label="Fluid KE/m [J/m]")
+            ax_t2.set_xlabel("Simulated Time [ms]")
+            ax_t2.set_ylabel("KE/m [J/m]")
+            ax_t2.legend(fontsize=7.5)
+            ax_t2.grid(True, alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig_th)
+            plt.close(fig_th)
