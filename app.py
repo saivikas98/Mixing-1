@@ -33,6 +33,8 @@ from cad_cfd_bridge import (
     generate_turbulence_properties,
     get_hs_preset,
     get_mag_preset,
+    has_uploaded_stl_assets,
+    load_uploaded_assembly,
 )
 from ns_2d_cfd import solve_2d_navier_stokes_cfd, shear_from_dissipation, dead_zone_velocity_metrics
 from blade_2d_xy_cfd import solve_2d_xy_blade_cfd, _build_static_masks, _build_rotating_mask_bbox
@@ -76,48 +78,52 @@ except ImportError:
 # GMP VESSEL PRESET LIBRARY (50, 100, 150, 200, 250, 300 L + 20 L & 1000 L)
 # ==============================================================================
 VESSEL_PRESETS = {
+    "100 L (ZG3 + HS5)": {
+        "V_L": 100.7, "T_tank": 0.535, "H_m": 0.48367, "bottom_type": "din28011_torispherical",
+        "jacket_top_m": 0.421, "cad_assembly_id": "Vessel_1_100L_ZG3_HS5",
+        "mag_preset": "Metenova Zero-g ZG3", "hs_preset": "Metenova HS5",
+        "mag_offset_mm": -150.0, "hs_offset_mm": 160.0, "mag_tilt_deg": 16.0, "hs_tilt_deg": 17.0,
+        "D_mag": 0.117, "blade_w": 0.0456, "D_rs": 0.105, "h_stator": 0.0282, "delta_gap": 0.0010,
+        "t_wall_mm": 3.5, "m_dot_j": 0.28, "V_jacket": 0.015, "N_mag": 350, "N_rs": 3000,
+        "mag_b": (120, 490), "rs_b": (1200, 3900),
+    },
+    "300 L (ZG5 + IKA UTE TP115/2)": {
+        "V_L": 291.9, "T_tank": 0.745, "H_m": 0.71936, "bottom_type": "din28011_torispherical",
+        "jacket_top_m": 0.595, "cad_assembly_id": "Vessel_2_300L_ZG5_UTE115",
+        "mag_preset": "Metenova Zero-g ZG5", "hs_preset": "IKA UTE TP115/2",
+        "mag_offset_mm": -140.0, "hs_offset_mm": 210.0, "mag_tilt_deg": 11.0, "hs_tilt_deg": 16.0,
+        "D_mag": 0.148, "blade_w": 0.0498, "D_rs": 0.099, "h_stator": 0.0250, "delta_gap": 0.0010,
+        "t_wall_mm": 4.5, "m_dot_j": 0.50, "V_jacket": 0.038, "N_mag": 300, "N_rs": 3000,
+        "mag_b": (120, 490), "rs_b": (1200, 3000),
+    },
     "50 L": {
-        "V_L": 50.0, "T_tank": 0.44, "H_m": 0.36, "mag_preset": "GMP 50 (GM05)", "hs_preset": "IKA UTE 60",
-        "D_mag": 0.096, "blade_w": 0.022, "D_rs": 0.048, "h_stator": 0.024, "t_wall_mm": 3.0,
-        "m_dot_j": 0.18, "V_jacket": 0.008, "N_mag": 350, "N_rs": 3000, "mag_b": (150, 500), "rs_b": (1500, 4500),
-    },
-    "100 L": {
-        "V_L": 100.0, "T_tank": 0.54, "H_m": 0.48, "mag_preset": "GMP 100 (GM1)", "hs_preset": "IKA UTE 60",
-        "D_mag": 0.120, "blade_w": 0.022, "D_rs": 0.048, "h_stator": 0.024, "t_wall_mm": 3.5,
-        "m_dot_j": 0.25, "V_jacket": 0.014, "N_mag": 350, "N_rs": 3000, "mag_b": (150, 500), "rs_b": (1500, 4500),
-    },
-    "150 L": {
-        "V_L": 150.0, "T_tank": 0.64, "H_m": 0.52, "mag_preset": "GMP 500 (GM5)", "hs_preset": "IKA UTE 115",
-        "D_mag": 0.142, "blade_w": 0.030, "D_rs": 0.096, "h_stator": 0.036, "t_wall_mm": 4.0,
-        "m_dot_j": 0.30, "V_jacket": 0.020, "N_mag": 320, "N_rs": 3000, "mag_b": (150, 490), "rs_b": (1500, 4200),
+        "V_L": 50.0, "T_tank": 0.44, "H_m": 0.36, "bottom_type": "elliptical",
+        "jacket_top_m": 0.30, "cad_assembly_id": "Custom",
+        "mag_preset": "GMP 50 (GM05)", "hs_preset": "IKA UTE 60",
+        "mag_offset_mm": -95.0, "hs_offset_mm": 115.0, "mag_tilt_deg": 0.0, "hs_tilt_deg": 0.0,
+        "D_mag": 0.096, "blade_w": 0.022, "D_rs": 0.048, "h_stator": 0.024, "delta_gap": 0.0020,
+        "t_wall_mm": 3.0, "m_dot_j": 0.18, "V_jacket": 0.008, "N_mag": 350, "N_rs": 3000,
+        "mag_b": (150, 490), "rs_b": (1500, 4500),
     },
     "200 L": {
-        "V_L": 200.0, "T_tank": 0.68, "H_m": 0.61, "mag_preset": "GMP 500 (GM5)", "hs_preset": "IKA UTE 115",
-        "D_mag": 0.142, "blade_w": 0.030, "D_rs": 0.096, "h_stator": 0.036, "t_wall_mm": 4.0,
-        "m_dot_j": 0.35, "V_jacket": 0.025, "N_mag": 300, "N_rs": 3000, "mag_b": (140, 490), "rs_b": (1500, 4200),
-    },
-    "250 L": {
-        "V_L": 250.0, "T_tank": 0.68, "H_m": 0.75, "mag_preset": "GMP 500 (GM5)", "hs_preset": "IKA UTE 115",
-        "D_mag": 0.142, "blade_w": 0.030, "D_rs": 0.096, "h_stator": 0.036, "t_wall_mm": 4.5,
-        "m_dot_j": 0.42, "V_jacket": 0.030, "N_mag": 300, "N_rs": 3000, "mag_b": (140, 490), "rs_b": (1400, 4000),
-    },
-    "300 L": {
-        "V_L": 300.0, "T_tank": 0.68, "H_m": 0.88, "mag_preset": "GMP 500 (GM5)", "hs_preset": "IKA UTE 115",
-        "D_mag": 0.142, "blade_w": 0.030, "D_rs": 0.096, "h_stator": 0.036, "t_wall_mm": 4.5,
-        "m_dot_j": 0.48, "V_jacket": 0.036, "N_mag": 300, "N_rs": 3000, "mag_b": (130, 490), "rs_b": (1300, 3800),
-    },
-    "20 L (Lab)": {
-        "V_L": 20.0, "T_tank": 0.30, "H_m": 0.31, "mag_preset": "GMP 50 (GM05)", "hs_preset": "IKA UTE 60",
-        "D_mag": 0.065, "blade_w": 0.015, "D_rs": 0.045, "h_stator": 0.020, "t_wall_mm": 3.0,
-        "m_dot_j": 0.12, "V_jacket": 0.004, "N_mag": 450, "N_rs": 3600, "mag_b": (200, 700), "rs_b": (2000, 5000),
+        "V_L": 200.0, "T_tank": 0.68, "H_m": 0.61, "bottom_type": "elliptical",
+        "jacket_top_m": 0.50, "cad_assembly_id": "Custom",
+        "mag_preset": "GMP 500 (GM5)", "hs_preset": "IKA UTE 115",
+        "mag_offset_mm": -140.0, "hs_offset_mm": 185.0, "mag_tilt_deg": 0.0, "hs_tilt_deg": 0.0,
+        "D_mag": 0.142, "blade_w": 0.030, "D_rs": 0.096, "h_stator": 0.036, "delta_gap": 0.0025,
+        "t_wall_mm": 4.0, "m_dot_j": 0.35, "V_jacket": 0.025, "N_mag": 300, "N_rs": 3000,
+        "mag_b": (140, 490), "rs_b": (1500, 3600),
     },
     "1000 L (Commercial)": {
-        "V_L": 1000.0, "T_tank": 0.95, "H_m": 1.49, "mag_preset": "GMP 1000 (GM10)", "hs_preset": "IKA UTE 150",
-        "D_mag": 0.160, "blade_w": 0.030, "D_rs": 0.126, "h_stator": 0.045, "t_wall_mm": 6.0,
-        "m_dot_j": 0.90, "V_jacket": 0.085, "N_mag": 260, "N_rs": 2400, "mag_b": (100, 450), "rs_b": (1000, 3200),
+        "V_L": 1000.0, "T_tank": 0.95, "H_m": 1.49, "bottom_type": "elliptical",
+        "jacket_top_m": 1.25, "cad_assembly_id": "Custom",
+        "mag_preset": "GMP 1000 (GM10)", "hs_preset": "IKA UTE 150",
+        "mag_offset_mm": -180.0, "hs_offset_mm": 230.0, "mag_tilt_deg": 0.0, "hs_tilt_deg": 0.0,
+        "D_mag": 0.160, "blade_w": 0.030, "D_rs": 0.126, "h_stator": 0.045, "delta_gap": 0.0030,
+        "t_wall_mm": 6.0, "m_dot_j": 0.90, "V_jacket": 0.085, "N_mag": 260, "N_rs": 2400,
+        "mag_b": (100, 450), "rs_b": (1000, 3200),
     },
 }
-
 
 def btn_width_kw() -> dict:
     """Version-safe full-width button kwargs (Streamlit 1.35 - 1.55+)."""
@@ -161,29 +167,29 @@ def safe_contour_levels(arr: np.ndarray, n_levels: int = 22, vmin: float = None,
 class VisiMixExtendedParams:
     n_r: int = 8
     n_z: int = 12
-    V_total: float = 0.200
-    T_tank: float = 0.68
-    H_liq_override: float = 0.0
-    bottom_type: str = "elliptical"
+    V_total: float = 0.2919
+    T_tank: float = 0.745
+    H_liq_override: float = 0.71936
+    bottom_type: str = "din28011_torispherical"
     P_headspace: float = 101325.0
     n_baffles: int = 0
     baffle_width_ratio: float = 0.083
-    off_center_ratio: float = 0.206
-    blade_width_mag: float = 0.030
-    stator_open_frac: float = 0.50
+    off_center_ratio: float = 0.188
+    blade_width_mag: float = 0.0498
+    stator_open_frac: float = 0.52
     v_dead_crit: float = 0.05
     wall_roughness_m: float = 0.8e-6
 
-    D_mag: float = 0.142
+    D_mag: float = 0.148
     N_mag_rpm: float = 300.0
     Np_mag_turb: float = 1.25
     C_L_mag: float = 45.0
     Nq_mag_turb: float = 0.72
     k_s_mag: float = 11.5
 
-    D_rs: float = 0.096
-    delta_gap: float = 0.0025
-    h_stator: float = 0.036
+    D_rs: float = 0.099
+    delta_gap: float = 0.0010
+    h_stator: float = 0.025
     N_rs_rpm: float = 3000.0
     Np_rs_turb: float = 2.4
     C_L_rs: float = 120.0
@@ -277,6 +283,10 @@ def build_compartment_mesh(p: VisiMixExtendedParams) -> dict:
         if p.bottom_type == "flat":
             A_dish = A_cross
             A_cyl_total = np.pi * p.T_tank * H_liq
+        elif p.bottom_type == "din28011_torispherical":
+            dish_d = 0.1938 * p.T_tank
+            A_dish = 1.175 * A_cross
+            A_cyl_total = np.pi * p.T_tank * max(H_liq - dish_d, 0.0)
         else:
             dish_d = 0.25 * p.T_tank
             A_dish = 1.380173 * A_cross
@@ -942,6 +952,8 @@ def render_highres_vessel_svg(
     field_name: str,
     unit: str,
     cmap_name: str,
+    mag_label: str = "Magnetic Mixer",
+    hs_label: str = "High-Shear (Z0)",
 ) -> str:
     Nr, Nz = m["Nr"], m["Nz"]
     f_min, f_max = float(np.min(field_2d)), float(np.max(field_2d))
@@ -1059,11 +1071,11 @@ def render_highres_vessel_svg(
       <rect x="{x_mag - 5:.1f}" y="{y_cyl_bot + 26:.1f}" width="10" height="38" fill="#475569" stroke="#0f172a"/>
       <polygon points="{x_mag - 22:.1f},{y_cyl_bot + 16:.1f} {x_mag + 22:.1f},{y_cyl_bot + 16:.1f} {x_mag + 16:.1f},{y_cyl_bot + 24:.1f} {x_mag - 16:.1f},{y_cyl_bot + 24:.1f}" fill="#94a3b8" stroke="#0f172a"/>
       <rect x="{x_mag - 15:.1f}" y="{y_dish_bot + jp + 2:.1f}" width="30" height="20" rx="3" fill="#334155"/>
-      <text x="{x_mag:.1f}" y="{y_dish_bot + jp + 35:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#1e293b">NovAseptic Mag</text>
+      <text x="{x_mag:.1f}" y="{y_dish_bot + jp + 35:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#1e293b">{mag_label}</text>
       <rect x="{x_rs - 5:.1f}" y="{y_cyl_bot + 22:.1f}" width="10" height="44" fill="#475569" stroke="#0f172a"/>
       <rect x="{x_rs - 16:.1f}" y="{y_cyl_bot + 4:.1f}" width="32" height="20" rx="3" fill="#fecaca" stroke="#dc2626" stroke-width="1.8"/>
       <rect x="{x_rs - 18:.1f}" y="{y_dish_bot + jp + 2:.1f}" width="36" height="22" rx="3" fill="#991b1b"/>
-      <text x="{x_rs:.1f}" y="{y_dish_bot + jp + 35:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#991b1b">IKA UTE (Z0)</text>
+      <text x="{x_rs:.1f}" y="{y_dish_bot + jp + 35:.1f}" text-anchor="middle" font-size="10" font-weight="600" fill="#991b1b">{hs_label}</text>
       <path d="{vessel_path}" fill="none" stroke="#1e293b" stroke-width="2.5"/>
       <text x="{cx:.1f}" y="{y_top_head + 28:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0369a1">Vortex Hv = {diag['H_v_mm']:.0f} mm ({vortex_frac*100:.0f}% H) | Cavern Hc/H = {diag['H_c_ratio']:.2f}</text>
       <g transform="translate(430,75)">
@@ -1108,9 +1120,11 @@ def build_scale_params(
         V_total=sp["V_L"] / 1000.0,
         T_tank=sp["T_tank"],
         H_liq_override=sp["H_m"],
+        bottom_type=sp.get("bottom_type", "din28011_torispherical"),
         D_mag=sp["D_mag"],
         blade_width_mag=sp["blade_w"],
         D_rs=sp["D_rs"],
+        delta_gap=sp.get("delta_gap", base.delta_gap),
         h_stator=sp["h_stator"],
         t_wall=sp["t_wall_mm"] / 1000.0,
         m_dot_j=sp["m_dot_j"],
@@ -1522,7 +1536,7 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
     hx, hy = cad_p.hs_xy()
     return "\n".join([
         "=" * 78,
-        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v7.0)",
+        "GMP DUAL BOTTOM-MOUNT MIXER - CAD + VISIMIX + 2D NAVIER-STOKES REPORT (v8.0)",
         "=" * 78,
         f"CAD    : {cad_p.mag_model_name} ({cad_p.mag_blade_style}) + {cad_p.hs_model_name} | Head={cad_p.bottom_type}",
         f"Origins: Mag=({mx*1000:.0f}, {my*1000:.0f}) mm | HS=({hx*1000:.0f}, {hy*1000:.0f}) mm",
@@ -1543,8 +1557,8 @@ def format_text_report(p: VisiMixExtendedParams, cad_p: BottomMixerVesselParams,
 # ==============================================================================
 # 8. STREAMLIT CAD + CFD UNIFIED SESSION STATE & SIDEBAR
 # ==============================================================================
-st.set_page_config(page_title="NovAseptic + IKA UTE: 3D CAD & Multi-Physics CFD", layout="wide")
-st.title("NovAseptic® GMP & IKA UTE: Unified 3D CAD + Multi-Physics CFD (v7.0)")
+st.set_page_config(page_title="100 L (ZG3+HS5) & 300 L (ZG5+UTE TP115/2): 3D CAD & CFD", layout="wide")
+st.title("Sterile Compounding Dual-Mixer CFD: 100 L (ZG3 + HS5) & 300 L (ZG5 + IKA UTE TP115/2) (v8.0)")
 st.caption(
     "Single-Source 3D B-Rep CAD (OpenFOAM STLs/STEP) • 385-Compartment Pseudo-CFD DAE • "
     "2D Axisymmetric Navier-Stokes (Laminar & Turbulent RANS) • VisiMix + DLVO • GP-UQ Scale-Up • PBE • 2D PINN"
@@ -1562,11 +1576,12 @@ def _apply_mag_preset(preset_name: str, sync_vessel: bool = False) -> None:
     st.session_state["mag_n_blades"] = int(pre["mag_n_blades"])
     st.session_state["mag_pitch_deg"] = float(pre["mag_blade_angle_deg"])
     st.session_state["mag_t_blade_mm"] = float(pre["mag_t_blade_mm"])
+    st.session_state["mag_tilt_deg"] = float(pre.get("mag_tilt_deg", 0.0))
     st.session_state["mag_rpm"] = float(pre["default_rpm"])
     if sync_vessel:
-        hs_pre = get_hs_preset(st.session_state.get("hs_preset_name", "IKA UTE 115"))
+        hs_pre = get_hs_preset(st.session_state.get("hs_preset_name", "IKA UTE TP115/2"))
         T_rec = max(float(pre["recommended_T_mm"]), float(hs_pre["min_vessel_T_mm"]))
-        H_rec = max(float(pre["recommended_H_mm"]), round(T_rec * 1.3, 0))
+        H_rec = float(pre["recommended_H_mm"])
         st.session_state["T_mm"] = T_rec
         st.session_state["H_mm"] = H_rec
         st.session_state["mag_offset_mm"] = float(pre["recommended_mag_offset_mm"])
@@ -1592,17 +1607,32 @@ def _apply_hs_preset(preset_name: str) -> None:
     st.session_state["hs_clearance_mm"] = float(pre["hs_clearance_mm"])
     st.session_state["hs_base_d_mm"] = float(pre["hs_base_d_mm"])
     st.session_state["hs_base_h_mm"] = float(pre["hs_base_h_mm"])
+    st.session_state["hs_tilt_deg"] = float(pre.get("hs_tilt_deg", 0.0))
     st.session_state["hs_rpm"] = float(pre["default_rpm"])
 
 
 def _apply_quick_volume(vol_label: str) -> None:
     sp = VESSEL_PRESETS[vol_label]
+    st.session_state["active_vessel_preset"] = vol_label
+    st.session_state["cad_assembly_id"] = sp.get("cad_assembly_id", "Custom")
+    st.session_state["bottom_type"] = sp.get("bottom_type", "din28011_torispherical")
+    st.session_state["jacket_top_mm"] = float(sp.get("jacket_top_m", 0.595) * 1000.0)
     st.session_state["mag_preset_name"] = sp["mag_preset"]
     st.session_state["hs_preset_name"] = sp["hs_preset"]
-    _apply_mag_preset(sp["mag_preset"], sync_vessel=True)
+    _apply_mag_preset(sp["mag_preset"], sync_vessel=False)
     _apply_hs_preset(sp["hs_preset"])
-    st.session_state["T_mm"] = float(round(sp["T_tank"] * 1000.0, 0))
-    st.session_state["H_mm"] = float(round(sp["H_m"] * 1000.0, 0))
+    st.session_state["T_mm"] = float(round(sp["T_tank"] * 1000.0, 2))
+    st.session_state["H_mm"] = float(round(sp["H_m"] * 1000.0, 2))
+    st.session_state["mag_offset_mm"] = float(sp["mag_offset_mm"])
+    st.session_state["mag_angle_deg"] = 0.0
+    st.session_state["mag_x_mm"] = float(sp["mag_offset_mm"])
+    st.session_state["mag_y_mm"] = 0.0
+    st.session_state["mag_tilt_deg"] = float(sp["mag_tilt_deg"])
+    st.session_state["hs_offset_mm"] = float(sp["hs_offset_mm"])
+    st.session_state["hs_angle_deg"] = 0.0
+    st.session_state["hs_x_mm"] = float(sp["hs_offset_mm"])
+    st.session_state["hs_y_mm"] = 0.0
+    st.session_state["hs_tilt_deg"] = float(sp["hs_tilt_deg"])
     st.session_state["m_dot_j_in"] = float(sp["m_dot_j"])
 
 
@@ -1614,11 +1644,11 @@ def _sync_coord_mode() -> None:
         hr = math.radians(st.session_state.get("hs_angle_deg", 0.0))
         st.session_state["mag_x_mm"] = round(st.session_state.get("mag_offset_mm", -140.0) * math.cos(mr), 2)
         st.session_state["mag_y_mm"] = round(st.session_state.get("mag_offset_mm", -140.0) * math.sin(mr), 2)
-        st.session_state["hs_x_mm"] = round(st.session_state.get("hs_offset_mm", 185.0) * math.cos(hr), 2)
-        st.session_state["hs_y_mm"] = round(st.session_state.get("hs_offset_mm", 185.0) * math.sin(hr), 2)
+        st.session_state["hs_x_mm"] = round(st.session_state.get("hs_offset_mm", 210.0) * math.cos(hr), 2)
+        st.session_state["hs_y_mm"] = round(st.session_state.get("hs_offset_mm", 210.0) * math.sin(hr), 2)
     else:
         mx, my = st.session_state.get("mag_x_mm", -140.0), st.session_state.get("mag_y_mm", 0.0)
-        hx, hy = st.session_state.get("hs_x_mm", 185.0), st.session_state.get("hs_y_mm", 0.0)
+        hx, hy = st.session_state.get("hs_x_mm", 210.0), st.session_state.get("hs_y_mm", 0.0)
         st.session_state["mag_offset_mm"] = round((-1.0 if (mx < 0 and abs(my) < 1e-6) else 1.0) * math.hypot(mx, my), 2)
         st.session_state["mag_angle_deg"] = 0.0 if (mx < 0 and abs(my) < 1e-6) else round(math.degrees(math.atan2(my, mx)), 2)
         st.session_state["hs_offset_mm"] = round((-1.0 if (hx < 0 and abs(hy) < 1e-6) else 1.0) * math.hypot(hx, hy), 2)
@@ -1627,41 +1657,50 @@ def _sync_coord_mode() -> None:
 
 if "cad_cfd_init" not in st.session_state:
     st.session_state["cad_cfd_init"] = True
-    st.session_state["m_dot_j_in"] = 0.35
+    st.session_state["m_dot_j_in"] = 0.50
     st.session_state["coord_mode"] = "Polar (R, θ)"
-    _apply_quick_volume("200 L")
+    _apply_quick_volume("300 L (ZG5 + IKA UTE TP115/2)")
 
 with st.sidebar:
-    st.header("1. CAD Vessel & OEM Mixers")
-    q_vol = st.selectbox("Quick Batch Volume Preset", ["50 L", "100 L", "150 L", "200 L", "250 L", "300 L", "1000 L (Commercial)"], index=3)
-    if st.button(f"Load {q_vol} GMP Vessel + Matched OEM Mixers", **btn_width_kw()):
+    st.header("1. Plant Vessel & OEM Mixers")
+    st.caption("Exact DIN 28011 Torispherical CAD Assemblies")
+    vb1, vb2 = st.columns(2)
+    if vb1.button("Load 100 L\n(ZG3 + HS5)", type=("primary" if st.session_state.get("cad_assembly_id") == "Vessel_1_100L_ZG3_HS5" else "secondary"), **btn_width_kw()):
+        _apply_quick_volume("100 L (ZG3 + HS5)")
+        st.rerun()
+    if vb2.button("Load 300 L\n(ZG5 + UTE115)", type=("primary" if st.session_state.get("cad_assembly_id") == "Vessel_2_300L_ZG5_UTE115" else "secondary"), **btn_width_kw()):
+        _apply_quick_volume("300 L (ZG5 + IKA UTE TP115/2)")
+        st.rerun()
+
+    preset_keys = list(VESSEL_PRESETS.keys())
+    cur_vp = st.session_state.get("active_vessel_preset", "300 L (ZG5 + IKA UTE TP115/2)")
+    q_vol = st.selectbox("All Vessel Presets", preset_keys, index=preset_keys.index(cur_vp) if cur_vp in preset_keys else 1)
+    if q_vol != cur_vp:
         _apply_quick_volume(q_vol)
         st.rerun()
 
     mag_list = list(NOVASEPTIC_GMP_PRESETS.keys())
-    selected_mag = st.selectbox("NovAseptic® Magnetic Mixer", mag_list, index=mag_list.index(st.session_state["mag_preset_name"]))
+    selected_mag = st.selectbox("Magnetic Mixer (Left / -X)", mag_list, index=mag_list.index(st.session_state["mag_preset_name"]))
     if selected_mag != st.session_state["mag_preset_name"]:
         st.session_state["mag_preset_name"] = selected_mag
         _apply_mag_preset(selected_mag, sync_vessel=False)
 
     hs_list = list(IKA_UTE_PRESETS.keys())
-    selected_hs = st.selectbox("IKA ULTRA-TURRAX® High-Shear", hs_list, index=hs_list.index(st.session_state["hs_preset_name"]))
+    selected_hs = st.selectbox("High-Shear Mixer (Right / +X)", hs_list, index=hs_list.index(st.session_state["hs_preset_name"]))
     if selected_hs != st.session_state["hs_preset_name"]:
         st.session_state["hs_preset_name"] = selected_hs
         _apply_hs_preset(selected_hs)
 
-    if st.button("Match Vessel & Opposite Offsets to OEMs", **btn_width_kw()):
-        _apply_mag_preset(selected_mag, sync_vessel=True)
-        st.rerun()
-
     with st.expander("Vessel & Positioning (+/-)", expanded=True):
-        T_mm = st.number_input("Vessel Diameter T [mm]", 150.0, 6000.0, key="T_mm", step=20.0)
-        H_mm = st.number_input("Liquid Height H [mm]", 150.0, 8000.0, key="H_mm", step=20.0)
-        bottom_type = st.selectbox("Bottom Head", ["elliptical", "flat"], index=0)
+        T_mm = st.number_input("Vessel ID T [mm]", 150.0, 6000.0, key="T_mm", step=5.0)
+        H_mm = st.number_input("Liquid Depth H (Apex→WVL) [mm]", 150.0, 8000.0, key="H_mm", step=5.0)
+        bt_opts = ["din28011_torispherical", "elliptical", "flat"]
+        bottom_type = st.selectbox("Bottom Head", bt_opts, index=bt_opts.index(st.session_state.get("bottom_type", "din28011_torispherical")), key="bottom_type")
+        jacket_top_mm = st.number_input("Jacket Top above TL [mm]", 50.0, 5000.0, key="jacket_top_mm", step=10.0)
         n_baffles = st.slider("Wall Baffles (CFD)", 0, 4, 0, step=1)
         coord_mode = st.radio("Position Mode", ["Polar (R, θ)", "Cartesian (X, Y)"], key="coord_mode", on_change=_sync_coord_mode, horizontal=True)
 
-    with st.expander("NovAseptic® Magnetic Mixer"):
+    with st.expander("Magnetic Mixer (Metenova ZG3 / ZG5)"):
         enable_mag = st.checkbox("Enable Magnetic Mixer", value=True)
         if coord_mode.startswith("Polar"):
             mag_offset_mm = st.number_input("Mag Radial Offset [mm] (+/-)", -2500.0, 2500.0, key="mag_offset_mm", step=5.0, disabled=not enable_mag)
@@ -1671,19 +1710,20 @@ with st.sidebar:
             mag_y_mm = st.number_input("Mag Y [mm] (+/-)", -2500.0, 2500.0, key="mag_y_mm", step=5.0, disabled=not enable_mag)
             mag_offset_mm = math.hypot(mag_x_mm, mag_y_mm)
             mag_angle_deg = math.degrees(math.atan2(mag_y_mm, mag_x_mm))
+        mag_tilt_deg = st.number_input("Inward Shaft Tilt [deg]", 0.0, 30.0, key="mag_tilt_deg", step=1.0, disabled=not enable_mag)
         mag_blade_style = st.selectbox("Blade Style", ["swept_hydrofoil", "flat_pitched"], index=0, disabled=not enable_mag)
-        mag_D_mm = st.number_input("Head OD A [mm]", 40.0, 800.0, key="mag_D_mm", step=2.0, disabled=not enable_mag)
-        mag_h_head_mm = st.number_input("Head Height B [mm]", 20.0, 400.0, key="mag_h_head_mm", step=2.0, disabled=not enable_mag)
-        mag_d_hub_mm = st.number_input("Hub OD C [mm]", 20.0, 400.0, key="mag_d_hub_mm", step=2.0, disabled=not enable_mag)
-        mag_base_d_mm = st.number_input("Tank Plate OD [mm]", 40.0, 500.0, key="mag_base_d_mm", step=5.0, disabled=not enable_mag)
+        mag_D_mm = st.number_input("Head OD Dia_A [mm]", 40.0, 800.0, key="mag_D_mm", step=1.0, disabled=not enable_mag)
+        mag_h_head_mm = st.number_input("Head Height B [mm]", 20.0, 400.0, key="mag_h_head_mm", step=1.0, disabled=not enable_mag)
+        mag_d_hub_mm = st.number_input("Magnet Skirt OD Dia_E [mm]", 20.0, 400.0, key="mag_d_hub_mm", step=1.0, disabled=not enable_mag)
+        mag_base_d_mm = st.number_input("Tank Plate OD [mm]", 40.0, 500.0, key="mag_base_d_mm", step=2.0, disabled=not enable_mag)
         mag_base_h_mm = st.number_input("Tank Plate Height [mm]", 4.0, 60.0, key="mag_base_h_mm", step=1.0, disabled=not enable_mag)
-        mag_clearance_mm = st.number_input("Bottom Clearance [mm]", 3.0, 50.0, key="mag_clearance_mm", step=1.0, disabled=not enable_mag)
+        mag_clearance_mm = st.number_input("Bottom Clearance [mm]", 3.0, 50.0, key="mag_clearance_mm", step=0.5, disabled=not enable_mag)
         mag_n_blades = st.slider("Blades", 3, 6, key="mag_n_blades", disabled=not enable_mag)
         mag_pitch_deg = st.slider("Blade Pitch [deg]", 15.0, 60.0, key="mag_pitch_deg", step=1.0, disabled=not enable_mag)
-        mag_t_blade_mm = st.number_input("Blade Thickness [mm]", 2.0, 20.0, key="mag_t_blade_mm", step=0.5, disabled=not enable_mag)
+        mag_t_blade_mm = st.number_input("Blade Thickness [mm]", 2.0, 20.0, key="mag_t_blade_mm", step=0.2, disabled=not enable_mag)
         mag_rpm = st.number_input("Magnetic Speed [RPM]", 0.0, 1000.0, key="mag_rpm", step=10.0, disabled=not enable_mag)
 
-    with st.expander("IKA UTE High-Shear Rotor-Stator"):
+    with st.expander("High-Shear Mixer (Metenova HS5 / IKA UTE TP115/2)"):
         enable_hs = st.checkbox("Enable High-Shear Disperser", value=True)
         if coord_mode.startswith("Polar"):
             hs_offset_mm = st.number_input("HS Radial Offset [mm] (+/-)", -2500.0, 2500.0, key="hs_offset_mm", step=5.0, disabled=not enable_hs)
@@ -1693,17 +1733,18 @@ with st.sidebar:
             hs_y_mm = st.number_input("HS Y [mm] (+/-)", -2500.0, 2500.0, key="hs_y_mm", step=5.0, disabled=not enable_hs)
             hs_offset_mm = math.hypot(hs_x_mm, hs_y_mm)
             hs_angle_deg = math.degrees(math.atan2(hs_y_mm, hs_x_mm))
+        hs_tilt_deg = st.number_input("HS Inward Shaft Tilt [deg]", 0.0, 30.0, key="hs_tilt_deg", step=1.0, disabled=not enable_hs)
         hs_d_rot_mm = st.number_input("Rotor OD [mm]", 25.0, 400.0, key="hs_d_rot_mm", step=1.0, disabled=not enable_hs)
-        hs_gap_mm = st.number_input("Rotor-Stator Gap [mm]", 1.2, 15.0, key="hs_gap_mm", step=0.25, disabled=not enable_hs)
+        hs_gap_mm = st.number_input("Rotor-Stator Radial Gap [mm]", 0.5, 15.0, key="hs_gap_mm", step=0.25, disabled=not enable_hs)
         hs_stator_thick_mm = st.number_input("Stator Thickness [mm]", 2.0, 30.0, key="hs_stator_thick_mm", step=0.5, disabled=not enable_hs)
-        hs_h_rot_mm = st.number_input("Dispersing Head Height [mm]", 10.0, 150.0, key="hs_h_rot_mm", step=2.0, disabled=not enable_hs)
-        hs_n_rot_blades = st.slider("Rotor Teeth", 4, 24, key="hs_n_rot_blades", disabled=not enable_hs)
-        hs_t_rot_blade_mm = st.number_input("Rotor Tooth Thick [mm]", 1.5, 15.0, key="hs_t_rot_blade_mm", step=0.5, disabled=not enable_hs)
-        hs_n_slots = st.slider("Stator Slots", 6, 30, key="hs_n_slots", disabled=not enable_hs)
-        hs_slot_ratio = st.slider("Stator Slot Open Ratio", 0.20, 0.75, key="hs_slot_ratio", step=0.05, disabled=not enable_hs)
-        hs_clearance_mm = st.number_input("Rotor Elevation [mm]", 15.0, 200.0, key="hs_clearance_mm", step=2.0, disabled=not enable_hs)
-        hs_base_d_mm = st.number_input("Flange OD [mm]", 60.0, 500.0, key="hs_base_d_mm", step=5.0, disabled=not enable_hs)
-        hs_base_h_mm = st.number_input("Flange Height [mm]", 6.0, 60.0, key="hs_base_h_mm", step=1.0, disabled=not enable_hs)
+        hs_h_rot_mm = st.number_input("Active Tooth Height [mm]", 10.0, 150.0, key="hs_h_rot_mm", step=1.0, disabled=not enable_hs)
+        hs_n_rot_blades = st.slider("Rotor Teeth", 4, 36, key="hs_n_rot_blades", disabled=not enable_hs)
+        hs_t_rot_blade_mm = st.number_input("Rotor Tooth Thick [mm]", 1.5, 15.0, key="hs_t_rot_blade_mm", step=0.2, disabled=not enable_hs)
+        hs_n_slots = st.slider("Stator Slots", 6, 40, key="hs_n_slots", disabled=not enable_hs)
+        hs_slot_ratio = st.slider("Stator Slot Open Ratio", 0.20, 0.75, key="hs_slot_ratio", step=0.02, disabled=not enable_hs)
+        hs_clearance_mm = st.number_input("Rotor Elevation [mm]", 4.0, 200.0, key="hs_clearance_mm", step=1.0, disabled=not enable_hs)
+        hs_base_d_mm = st.number_input("Flange / Pedestal OD [mm]", 60.0, 500.0, key="hs_base_d_mm", step=2.0, disabled=not enable_hs)
+        hs_base_h_mm = st.number_input("Flange Height [mm]", 4.0, 60.0, key="hs_base_h_mm", step=1.0, disabled=not enable_hs)
         hs_rpm = st.number_input("High-Shear Speed [RPM]", 0.0, 12000.0, key="hs_rpm", step=100.0, disabled=not enable_hs)
         lin_tol_mm = st.select_slider("STL Deflection [mm]", [0.1, 0.2, 0.5, 1.0], value=0.5)
 
@@ -1772,23 +1813,27 @@ with st.sidebar:
         zeta_mV = st.slider("Zeta Potential ζ [mV]", -60.0, 60.0, -28.0, step=2.0)
 
     b1, b2 = st.columns(2)
-    b1.markdown(f"{'✅' if HAS_CADQUERY else '⚠️'} `cadquery`")
-    b2.markdown(f"{'✅' if HAS_FLUIDS else '⚠️'} `fluids`")
+    b1.markdown(f"{'✅' if has_uploaded_stl_assets('Vessel_2_300L_ZG5_UTE115') else '⚠️'} `100L/300L STLs`")
+    b2.markdown(f"{'✅' if HAS_CADQUERY else '⚠️'} `cadquery`")
     b1.markdown(f"{'✅' if HAS_SKLEARN else '⚠️'} `GP-UQ`")
     b2.markdown(f"{'✅' if (HAS_PINNFACTORY or HAS_TORCH) else '⚠️'} `PINN`")
 
 # ==============================================================================
 # BUILD CAD PARAMS -> BRIDGE DIRECTLY TO CFD PARAMS
 # ==============================================================================
+active_asm_id = st.session_state.get("cad_assembly_id", "Vessel_2_300L_ZG5_UTE115")
 cad_params = BottomMixerVesselParams(
     T=T_mm / 1000.0,
     H=H_mm / 1000.0,
     bottom_type=bottom_type,
+    jacket_top_above_tl=jacket_top_mm / 1000.0,
+    cad_assembly_id=active_asm_id,
     enable_mag=enable_mag,
     mag_model_name=selected_mag,
     mag_blade_style=mag_blade_style,
     mag_radial_offset=mag_offset_mm / 1000.0,
     mag_angle_deg=mag_angle_deg,
+    mag_tilt_deg=mag_tilt_deg,
     mag_D=mag_D_mm / 1000.0,
     mag_h_head=mag_h_head_mm / 1000.0,
     mag_d_hub=mag_d_hub_mm / 1000.0,
@@ -1803,6 +1848,7 @@ cad_params = BottomMixerVesselParams(
     hs_model_name=selected_hs,
     hs_radial_offset=hs_offset_mm / 1000.0,
     hs_angle_deg=hs_angle_deg,
+    hs_tilt_deg=hs_tilt_deg,
     hs_d_rotor=hs_d_rot_mm / 1000.0,
     hs_h_rotor=hs_h_rot_mm / 1000.0,
     hs_n_rotor_blades=hs_n_rot_blades,
@@ -1820,11 +1866,24 @@ cad_params = BottomMixerVesselParams(
 
 cad_result = None
 cad_error = None
-if HAS_CADQUERY:
-    cache_key = cad_params.cache_key()
+cache_key = cad_params.cache_key()
+if has_uploaded_stl_assets(active_asm_id):
     if st.session_state.get("cad_key") != cache_key:
         try:
-            with st.spinner("Generating NovAseptic + IKA UTE 3D CAD and OpenFOAM STLs..."):
+            cad_params.validate()
+            with st.spinner(f"Loading exact watertight 3D CAD assembly ({active_asm_id})..."):
+                st.session_state["cad_result"] = load_uploaded_assembly(active_asm_id, cad_params)
+                st.session_state["cad_key"] = cache_key
+                st.session_state["cad_error"] = None
+        except Exception as exc:
+            st.session_state["cad_error"] = str(exc)
+            st.session_state["cad_result"] = None
+    cad_result = st.session_state.get("cad_result")
+    cad_error = st.session_state.get("cad_error")
+elif HAS_CADQUERY:
+    if st.session_state.get("cad_key") != cache_key:
+        try:
+            with st.spinner("Generating parametric 3D CAD and OpenFOAM STLs..."):
                 st.session_state["cad_result"] = build_bottom_mixer_assembly(cad_params)
                 st.session_state["cad_key"] = cache_key
                 st.session_state["cad_error"] = None
@@ -1913,19 +1972,21 @@ tab_cad, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab_eq, tab_xy = st.tab
 with tab_cad:
     if cad_error:
         st.error(f"CAD Geometry Validation Warning: {cad_error}")
-        st.info("Click **Match Vessel & Opposite Offsets to OEMs** or load a Quick Batch Volume Preset in the sidebar to auto-space both mixers.")
-    elif not HAS_CADQUERY:
-        st.warning("`cadquery` is not installed in this environment. Install `cadquery>=2.4.0` + `packages.txt` to enable 3D B-Rep STL/STEP generation. All CFD Tabs (2–9) are active using your exact CAD parameters.")
-    elif cad_result is not None:
+        st.info("Click **Load 100 L (ZG3 + HS5)** or **Load 300 L (ZG5 + UTE115)** in the sidebar to restore the exact validated vessel geometry.")
+    elif cad_result is None:
+        st.warning("Custom CAD geometry requires `cadquery>=2.4.0` to mesh on the fly. Select **100 L (ZG3 + HS5)** or **300 L (ZG5 + UTE115)** in the sidebar to view and export the exact embedded 3D STL assemblies directly.")
+    else:
         meta = cad_result.metadata
         mx_mm, my_mm = meta["mag_xy_mm"]
         hx_mm, hy_mm = meta["hs_xy_mm"]
+        if meta.get("source_type") == "exact_uploaded_stl":
+            st.success(f"**Exact Embedded CAD Assembly Loaded:** {meta['assembly_label']}  |  **Head:** {meta['head_standard']}")
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("NovAseptic Mag (X, Y)", f"({mx_mm:.0f}, {my_mm:.0f}) mm", delta=f"v_tip = {meta['mag_tip_speed']:.2f} m/s")
-        k2.metric("IKA UTE HS (X, Y)", f"({hx_mm:.0f}, {hy_mm:.0f}) mm", delta=f"v_tip = {meta['hs_tip_speed']:.2f} m/s")
-        k3.metric("Center Separation", f"{meta['center_distance_mm']:.0f} mm", delta=f"Stator OD = {meta['hs_stator_od_mm']:.0f} mm")
-        k4.metric("CFD Bridge Power", f"{diag['P_tot_W']:.0f} W", delta=f"Np_mag = {params.Np_mag_turb:.2f}")
+        k1.metric(f"{selected_mag} (X, Y)", f"({mx_mm:.0f}, {my_mm:.0f}) mm", delta=f"Tilt {cad_params.mag_tilt_deg:.0f}° | v_tip = {meta['mag_tip_speed']:.2f} m/s")
+        k2.metric(f"{selected_hs} (X, Y)", f"({hx_mm:.0f}, {hy_mm:.0f}) mm", delta=f"Tilt {cad_params.hs_tilt_deg:.0f}° | v_tip = {meta['hs_tip_speed']:.2f} m/s")
+        k3.metric("Center Separation", f"{meta['center_distance_mm']:.0f} mm", delta=f"Gap = {cad_params.hs_gap*1000:.1f} mm | Stator OD = {meta['hs_stator_od_mm']:.0f} mm")
+        k4.metric("CFD Bridge Power", f"{diag['P_tot_W']:.0f} W", delta=f"V_WVL = {V_L:.1f} L")
 
         col_3d, col_dl = st.columns([2.1, 1.0])
         with col_3d:
@@ -2034,7 +2095,7 @@ with tab1:
         "Energy Dissipation (log10)": (np.log10(np.maximum(diag_cur["eps_zones"][1:], 1e-6)).reshape((n_r, n_z)), float(np.log10(max(diag_cur["eps_zones"][0], 1e-6))), "log10 W/kg", "magma"),
     }
     f2d, z0_v, unit, cm = f_map[field_choice]
-    components.html(render_highres_vessel_svg(params, mesh, f2d, z0_v, T_j_cur_C, diag_cur, t_cur, field_choice, unit, cm), height=535, scrolling=False)
+    components.html(render_highres_vessel_svg(params, mesh, f2d, z0_v, T_j_cur_C, diag_cur, t_cur, field_choice, unit, cm, mag_label=selected_mag.replace("Metenova Zero-g ", "Metenova "), hs_label=f"{selected_hs} (Z0)"), height=535, scrolling=False)
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 7.0))
     Tb = y_arr[1:N_comp, :] - 273.15
@@ -2130,13 +2191,13 @@ with tab2:
 # TAB 4: FLOWMLLAB GP-UQ MULTI-SCALE OPTIMIZER
 # ==============================================================================
 with tab3:
-    st.subheader("FlowMLLab-Style GP-UQ Multi-Scale Optimizer (50 / 100 / 150 / 200 / 250 / 300 L)")
+    st.subheader("FlowMLLab-Style GP-UQ Multi-Scale Optimizer (100 L ZG3+HS5 → 300 L ZG5+UTE TP115/2)")
     scale_opts = list(VESSEL_PRESETS.keys())
 
     vs1, vs2, vs3 = st.columns(3)
-    ref_scale = vs1.selectbox("Reference Baseline Vessel", scale_opts, index=scale_opts.index("50 L"))
-    tgt_1 = vs2.selectbox("Target Scale 1", scale_opts, index=scale_opts.index("200 L"))
-    tgt_2 = vs3.selectbox("Target Scale 2", scale_opts, index=scale_opts.index("300 L"))
+    ref_scale = vs1.selectbox("Reference Baseline Vessel", scale_opts, index=scale_opts.index("100 L (ZG3 + HS5)"))
+    tgt_1 = vs2.selectbox("Target Scale 1", scale_opts, index=scale_opts.index("300 L (ZG5 + IKA UTE TP115/2)"))
+    tgt_2 = vs3.selectbox("Target Scale 2", scale_opts, index=scale_opts.index("200 L"))
 
     ref_sp = VESSEL_PRESETS[ref_scale]
     sc1, sc2, sc3 = st.columns(3)
@@ -2687,7 +2748,7 @@ with tab_eq:
 with tab_xy:
     st.subheader("2D Horizontal (x-y) Blade-Resolved CFD — Meshed Rotating Blades, Stator Slots & Baffles")
     st.caption(
-        "Directly resolves the actual rotating NovAseptic blades, rotating IKA UTE toothed rotor, "
+        "Directly resolves the actual rotating Metenova ZG3/ZG5 blades, rotating Metenova HS5 / IKA UTE TP115/2 toothed rotor, "
         "stationary slotted stator cage, off-center shaft coordinates, circular tank wall, and wall baffles "
         "using Volume-Penalized Immersed-Boundary Navier-Stokes + Herschel-Bulkley + 2D Smagorinsky LES "
         "with exact DCT-II incompressible pressure projection (max |∇·u| ~ 1e-12 s⁻¹)."
@@ -2705,7 +2766,7 @@ with tab_xy:
         [
             "Full Vessel (Dual Off-Center Mixers)",
             "Zoom: High-Shear Rotor-Stator Head",
-            "Zoom: NovAseptic Magnetic Head",
+            "Zoom: Magnetic Impeller Head",
         ],
         key="xy_domain",
     )
@@ -2783,7 +2844,7 @@ with tab_xy:
         if xy_domain == "Zoom: High-Shear Rotor-Stator Head" and cad_params.enable_hs:
             Lh_p, cx_p, cy_p = 0.5 * cad_params.hs_stator_od() * 1.65, hx_p, hy_p
             hm_p, hh_p, nb_p = False, True, 0
-        elif xy_domain == "Zoom: NovAseptic Magnetic Head" and cad_params.enable_mag:
+        elif xy_domain == "Zoom: Magnetic Impeller Head" and cad_params.enable_mag:
             Lh_p, cx_p, cy_p = 0.5 * float(cad_params.mag_D) * 1.85, mx_p, my_p
             hm_p, hh_p, nb_p = True, False, 0
         else:
