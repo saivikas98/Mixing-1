@@ -79,7 +79,7 @@ def _build_static_masks(
     r_baf_in = R_tank - W_b
 
     r_hs_rot = 0.5 * hs_d_rot
-    gap_eff = max(hs_gap, 0.90 * dx) if hs_gap > 0.0 else 0.0
+    gap_eff = max(hs_gap, 0.85 * dx) if hs_gap > 0.0 else 0.0
     r_stat_in = r_hs_rot + gap_eff
     t_stat_eff = max(hs_stator_thick, 1.30 * dx)
     r_stat_out = r_stat_in + t_stat_eff
@@ -153,7 +153,7 @@ def _build_rotating_mask_bbox(
     Yb = Y[i0:i1, j0:j1]
 
     sub = np.array([-1.0 / 3.0, 0.0, 1.0 / 3.0]) * dx
-    t_eff = max(t_blade, 1.25 * dx)
+    t_eff = max(t_blade, 0.95 * dx if n_blades >= 16 else 1.25 * dx)
     sec = 2.0 * np.pi / max(n_blades, 1)
     acc = np.zeros_like(Xb)
 
@@ -208,7 +208,7 @@ def solve_2d_xy_blade_cfd(
 
     # Physical presence vs active rotation
     has_mag_geom = bool(cad_p.enable_mag) and (domain_mode != "Zoom: High-Shear Rotor-Stator Head")
-    has_hs_geom = bool(cad_p.enable_hs) and (domain_mode != "Zoom: NovAseptic Magnetic Head")
+    has_hs_geom = bool(cad_p.enable_hs) and (domain_mode not in ("Zoom: Magnetic Impeller Head", "Zoom: NovAseptic Magnetic Head"))
 
     mag_rpm_eff = float(cad_p.mag_rpm) if (has_mag_geom and operating_case != "HSM only") else 0.0
     hs_rpm_eff = float(cad_p.hs_rpm) if (has_hs_geom and operating_case != "MAG only") else 0.0
@@ -220,7 +220,7 @@ def solve_2d_xy_blade_cfd(
         L_half = 0.5 * cad_p.hs_stator_od() * 1.65
         cx_dom, cy_dom = hx, hy
         is_zoom = True
-    elif domain_mode == "Zoom: NovAseptic Magnetic Head" and cad_p.enable_mag:
+    elif domain_mode in ("Zoom: Magnetic Impeller Head", "Zoom: NovAseptic Magnetic Head") and cad_p.enable_mag:
         L_half = 0.5 * float(cad_p.mag_D) * 1.85
         cx_dom, cy_dom = mx, my
         is_zoom = True
