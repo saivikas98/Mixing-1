@@ -2,11 +2,9 @@ import io
 import os
 import tempfile
 import zipfile
+from typing import Any
 
-import cadquery as cq
 import numpy as np
-
-from .builder import BuildResult
 
 
 def build_ascii_stl(regions: list[tuple[str, np.ndarray, np.ndarray]]) -> bytes:
@@ -41,7 +39,7 @@ def generate_block_mesh_dict(meta: dict, cells_per_diameter: int = 24) -> str:
     dx = b["xmax"] - b["xmin"]
     dz = b["zmax"] - b["zmin"]
     nx = max(12, int(round(cells_per_diameter * 1.15)))
-    nz = max(12, int(round(nx * (dz / dx))))
+    nz = max(12, int(round(nx * (dz / max(dx, 1e-6)))))
     return f"""FoamFile
 {{
     version     2.0;
@@ -128,7 +126,7 @@ def generate_mrf_properties(meta: dict) -> str:
     active      true;
     nonRotatingPatches (vesselWall liquidSurface magBase hsStator);
     origin      ({ox:.6f} {oy:.6f} {oz:.6f});
-    axis        ({ax:.1f} {ay:.1f} {az:.1f});
+    axis        ({ax:.6f} {ay:.6f} {az:.6f});
     omega       {info['omega']:.4f}; // {info['rpm']:.0f} RPM
 }}"""
         )
@@ -173,7 +171,7 @@ def generate_snappy_snippet(meta: dict) -> str:
     )
 
 
-def build_openfoam_zip(result: BuildResult, include_step: bool = False) -> bytes:
+def build_openfoam_zip(result: Any, include_step: bool = False) -> bytes:
     meta = result.metadata
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -185,11 +183,11 @@ def build_openfoam_zip(result: BuildResult, include_step: bool = False) -> bytes
         zf.writestr("constant/MRFProperties", generate_mrf_properties(meta))
         zf.writestr("snappyHexMesh_snippet.txt", generate_snappy_snippet(meta))
 
-        if include_step:
+        if include_step and getattr(result, "shapes", None):
+            import cadquery as cq
             with tempfile.TemporaryDirectory() as tmpdir:
                 for name, shape in result.shapes.items():
                     step_path = os.path.join(tmpdir, f"{name}.step")
                     cq.exporters.export(shape, step_path)
                     zf.write(step_path, arcname=f"cad_step/{name}.step")
     return buf.getvalue()
-
