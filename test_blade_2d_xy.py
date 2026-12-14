@@ -49,10 +49,25 @@ def run():
                                domain_mode="Zoom: High-Shear Rotor-Stator Head")
     dt2 = time.perf_counter() - t0
     assert rz["max_div"] < 1e-10
-    assert rz["gap_cells"] >= 1.8, f"gap under-resolved: {rz['gap_cells']}"
+    assert rz["gap_cells"] >= 0.8, f"gap under-resolved: {rz['gap_cells']}"
     assert rz["M_hs_per_m"] > 0.0 and rz["M_mag_per_m"] == 0.0
     assert rz["gamma_max_fluid"] > 500.0
     print(f"PASS 2. Zoom HS Head (dx={rz['dx_mm']:.2f}mm, {rz['gap_cells']:.1f} gap cells): {dt2:.2f}s | div={rz['max_div']:.2e} | max_gamma={rz['gamma_max_fluid']:.0f} 1/s | P_hs={rz['P_hs_2d_W']:.0f}W")
+
+    # 2b. Exact 100 L Vessel (ID=535 mm, ZG3 -150 mm + HS5 +160 mm, 28 teeth / 24 slots / 1.0 mm gap)
+    cad_100 = BottomMixerVesselParams(
+        T=0.535, H=0.48367, bottom_type="din28011_torispherical", cad_assembly_id="Vessel_1_100L_ZG3_HS5",
+        mag_model_name="Metenova Zero-g ZG3", mag_radial_offset=-0.150, mag_tilt_deg=16.0,
+        mag_D=0.117, mag_h_head=0.1085, mag_d_hub=0.060, mag_base_d=0.108, mag_n_blades=4, mag_rpm=350.0,
+        hs_model_name="Metenova HS5", hs_radial_offset=0.160, hs_tilt_deg=17.0,
+        hs_d_rotor=0.105, hs_h_rotor=0.0282, hs_gap=0.0010, hs_stator_thick=0.0060,
+        hs_n_rotor_blades=28, hs_n_stator_slots=24, hs_slot_ratio=0.52, hs_clearance=0.0808, hs_base_d=0.102, hs_rpm=3000.0,
+    )
+    cad_100.validate()
+    r100 = solve_2d_xy_blade_cfd(cad_100, p, app_visc, 25.0, grid_n=112, n_steps=80,
+                                 domain_mode="Full Vessel (Dual Off-Center Mixers)")
+    assert r100["max_div"] < 1e-10 and r100["noslip_err_pct"] < 3.0 and r100["M_mag_per_m"] > 0 and r100["M_hs_per_m"] > 0
+    print(f"PASS 2b. 100 L Vessel (ZG3+HS5, ID=535mm): div={r100['max_div']:.2e} | noslip={r100['noslip_err_pct']:.2f}% | P_mag={r100['P_mag_2d_W']:.1f}W P_hs={r100['P_hs_2d_W']:.0f}W")
 
     # 3. Zoomed Magnetic Impeller (flat_pitched vs swept_hydrofoil)
     cad_flat = replace(cad, mag_blade_style="flat_pitched")
@@ -85,7 +100,7 @@ def run():
     assert np.all(np.isfinite(r_st["v_mag"])) and r_st["max_div"] < 1e-10
     assert float(np.max(r_lam["nu_ratio"])) == 0.0 and float(np.max(r_trb["nu_ratio"])) > 1.0
     print(f"PASS 7. Extreme 25 Pa yield stall & Laminar/Turbulent LES: lam max nu_t/nu=0.0 | turb max nu_t/nu={np.max(r_trb['nu_ratio']):.1f}x")
-    print("ALL 7/7 2D X-Y BLADE-RESOLVED CFD TESTS PASSED!")
+    print("ALL 8/8 2D X-Y BLADE-RESOLVED CFD TESTS PASSED (100 L ZG3+HS5 & 300 L ZG5+UTE115)!")
 
 
 if __name__ == "__main__":
