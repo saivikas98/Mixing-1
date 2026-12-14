@@ -10,33 +10,34 @@ from vessel_cad.presets import (
     get_hs_preset,
     get_mag_preset,
 )
+from vessel_cad.exporter import (
+    build_ascii_stl,
+    generate_block_mesh_dict,
+    generate_mrf_properties,
+    generate_snappy_snippet,
+    generate_surface_feature_extract_dict,
+)
+from vessel_cad.stl_assemblies import (
+    STLAssemblyResult,
+    UPLOADED_ASSEMBLY_FILES,
+    has_uploaded_stl_assets,
+    load_uploaded_assembly,
+    load_uploaded_specs,
+)
 
 try:
     from vessel_cad.builder import BuildResult, build_bottom_mixer_assembly
-    from vessel_cad.exporter import (
-        build_ascii_stl,
-        generate_block_mesh_dict,
-        generate_mrf_properties,
-        generate_snappy_snippet,
-        generate_surface_feature_extract_dict,
-    )
     HAS_CADQUERY = True
 except Exception:
-    BuildResult = Any
+    BuildResult = STLAssemblyResult
     build_bottom_mixer_assembly = None
-    build_ascii_stl = None
-    generate_block_mesh_dict = None
-    generate_mrf_properties = None
-    generate_snappy_snippet = None
-    generate_surface_feature_extract_dict = None
     HAS_CADQUERY = False
 
 
 def cad_to_cfd_kwargs(cad_p: BottomMixerVesselParams, target_cls: Any = None) -> dict[str, Any]:
     """
-    Translates exact NovAseptic + IKA UTE CAD geometry (BottomMixerVesselParams)
+    Translates exact Metenova ZG3/ZG5 + HS5/IKA UTE TP115/2 CAD geometry (BottomMixerVesselParams)
     into the physical geometry & impeller fields of VisiMixExtendedParams.
-    Automatically includes H_liq_override & bottom_type when target_cls supports them.
     """
     V_m3 = max(cad_p.liquid_volume_m3(), 0.005)
     Np_mag, Nq_mag = (1.25, 0.72) if cad_p.mag_blade_style == "swept_hydrofoil" else (1.65, 0.62)
@@ -128,6 +129,7 @@ def generate_control_dict_functions(meta: dict, cfd_p) -> str:
     blocks = []
     if meta.get("enable_mag") and "MRFZone_mag" in meta.get("mrf_zones", {}):
         ox, oy, oz = meta["mrf_zones"]["MRFZone_mag"]["origin"]
+        ax, ay, az = meta["mrf_zones"]["MRFZone_mag"]["axis"]
         om = meta["mrf_zones"]["MRFZone_mag"]["omega"]
         blocks.append(f"""    forces_mag
     {{
@@ -138,11 +140,12 @@ def generate_control_dict_functions(meta: dict, cfd_p) -> str:
         patches         (magImpeller);
         rho             rhoInf;
         rhoInf          {cfd_p.rho:.1f};
-        CofR            ({ox:.6f} {oy:.6f} {oz:.6f}); // P_mag = |Mz| * {om:.4f} rad/s
+        CofR            ({ox:.6f} {oy:.6f} {oz:.6f}); // axis=({ax:.4f} {ay:.4f} {az:.4f}), P = |M.axis| * {om:.4f} rad/s
     }}""")
 
     if meta.get("enable_hs") and "MRFZone_hs" in meta.get("mrf_zones", {}):
         ox, oy, oz = meta["mrf_zones"]["MRFZone_hs"]["origin"]
+        ax, ay, az = meta["mrf_zones"]["MRFZone_hs"]["axis"]
         om = meta["mrf_zones"]["MRFZone_hs"]["omega"]
         blocks.append(f"""    forces_rs
     {{
@@ -153,7 +156,7 @@ def generate_control_dict_functions(meta: dict, cfd_p) -> str:
         patches         (hsRotor);
         rho             rhoInf;
         rhoInf          {cfd_p.rho:.1f};
-        CofR            ({ox:.6f} {oy:.6f} {oz:.6f}); // P_rs = |Mz| * {om:.4f} rad/s
+        CofR            ({ox:.6f} {oy:.6f} {oz:.6f}); // axis=({ax:.4f} {ay:.4f} {az:.4f}), P = |M.axis| * {om:.4f} rad/s
     }}""")
 
     blocks.append(f"""    deadZoneMask
@@ -186,8 +189,8 @@ def generate_control_dict_functions(meta: dict, cfd_p) -> str:
     return "// Append inside system/controlDict\nfunctions\n{\n" + "\n\n".join(blocks) + "\n}\n"
 
 
-def build_full_openfoam_cfd_zip(result: BuildResult, cfd_p, include_step: bool = False) -> bytes:
-    """Exports a complete coupled CAD + CFD OpenFOAM case bundle."""
+def build_full_openfoam_cfd_zip(result: Any, cfd_p, include_step: bool = False) -> bytes:
+    """Exports a complete coupled CAD + CFD OpenFOAM case bundle (works with or without CadQuery)."""
     import os
     import tempfile
 
@@ -205,7 +208,7 @@ def build_full_openfoam_cfd_zip(result: BuildResult, cfd_p, include_step: bool =
         zf.writestr("system/controlDict_functions_snippet.txt", generate_control_dict_functions(meta, cfd_p))
         zf.writestr("snappyHexMesh_snippet.txt", generate_snappy_snippet(meta))
 
-        if include_step:
+        if include_step and getattr(result, "shapes", None):
             import cadquery as cq
 
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -214,4 +217,3 @@ def build_full_openfoam_cfd_zip(result: BuildResult, cfd_p, include_step: bool =
                     cq.exporters.export(shape, step_path)
                     zf.write(step_path, arcname=f"cad_step/{name}.step")
     return buf.getvalue()
-
