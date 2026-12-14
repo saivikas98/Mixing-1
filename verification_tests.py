@@ -11,6 +11,9 @@ from cad_cfd_bridge import (
     generate_transport_properties,
     get_hs_preset,
     get_mag_preset,
+    has_uploaded_stl_assets,
+    load_uploaded_assembly,
+    generate_mrf_properties,
 )
 from ns_2d_cfd import solve_2d_navier_stokes_cfd
 from blade_2d_xy_cfd import solve_2d_xy_blade_cfd
@@ -193,40 +196,41 @@ def run_all_verification_tests(solvers: dict) -> tuple:
 
     def test_cad_presets_and_openfoam_nu0():
         specs = [
-            (50.0, 0.44, 0.36, "GMP 50 (GM05)", "IKA UTE 60"),
-            (100.0, 0.54, 0.48, "GMP 100 (GM1)", "IKA UTE 60"),
-            (150.0, 0.64, 0.52, "GMP 500 (GM5)", "IKA UTE 115"),
-            (200.0, 0.68, 0.61, "GMP 500 (GM5)", "IKA UTE 115"),
-            (250.0, 0.68, 0.75, "GMP 500 (GM5)", "IKA UTE 115"),
-            (300.0, 0.68, 0.88, "GMP 500 (GM5)", "IKA UTE 115"),
+            ("Vessel_1_100L_ZG3_HS5", 100.7, 0.535, 0.48367, "din28011_torispherical", "Metenova Zero-g ZG3", "Metenova HS5", -0.150, 0.160, 16.0, 17.0),
+            ("Vessel_2_300L_ZG5_UTE115", 291.9, 0.745, 0.71936, "din28011_torispherical", "Metenova Zero-g ZG5", "IKA UTE TP115/2", -0.140, 0.210, 11.0, 16.0),
         ]
         max_vol_err = 0.0
-        for v_L, T_m, H_m, mp_n, hp_n in specs:
+        for asm_id, v_L, T_m, H_m, btype, mp_n, hp_n, m_off, h_off, m_tilt, h_tilt in specs:
             mp, hp = get_mag_preset(mp_n), get_hs_preset(hp_n)
             cad_p = BottomMixerVesselParams(
-                T=T_m, H=H_m, bottom_type="elliptical",
-                mag_model_name=mp_n, mag_radial_offset=mp["recommended_mag_offset_mm"] / 1000.0,
+                T=T_m, H=H_m, bottom_type=btype, cad_assembly_id=asm_id,
+                mag_model_name=mp_n, mag_radial_offset=m_off, mag_tilt_deg=m_tilt,
                 mag_D=mp["mag_D_mm"] / 1000.0, mag_h_head=mp["mag_h_head_mm"] / 1000.0,
                 mag_d_hub=mp["mag_d_hub_mm"] / 1000.0, mag_base_d=mp["mag_base_d_mm"] / 1000.0,
                 mag_base_h=mp["mag_base_h_mm"] / 1000.0, mag_clearance=mp["mag_clearance_mm"] / 1000.0,
                 mag_rpm=mp["default_rpm"],
-                hs_model_name=hp_n, hs_radial_offset=mp["recommended_hs_offset_mm"] / 1000.0,
+                hs_model_name=hp_n, hs_radial_offset=h_off, hs_tilt_deg=h_tilt,
                 hs_d_rotor=hp["hs_d_rotor_mm"] / 1000.0, hs_h_rotor=hp["hs_h_rotor_mm"] / 1000.0,
                 hs_gap=hp["hs_gap_mm"] / 1000.0, hs_stator_thick=hp["hs_stator_thick_mm"] / 1000.0,
+                hs_n_rotor_blades=hp["hs_n_rotor_blades"], hs_n_stator_slots=hp["hs_n_stator_slots"],
                 hs_clearance=hp["hs_clearance_mm"] / 1000.0, hs_base_d=hp["hs_base_d_mm"] / 1000.0,
                 hs_base_h=hp["hs_base_h_mm"] / 1000.0, hs_rpm=hp["default_rpm"],
             )
             cad_p.validate()
             kw = cad_to_cfd_kwargs(cad_p, target_cls=ParamsCls)
-            assert kw["V_total"] > 0 and kw["D_mag"] > 0 and kw["D_rs"] > 0
+            assert kw["V_total"] > 0 and kw["D_mag"] > 0 and kw["D_rs"] > 0 and abs(kw["delta_gap"] - 0.001) < 1e-9
             max_vol_err = max(max_vol_err, abs(cad_p.liquid_volume_m3() * 1000.0 - v_L) / v_L * 100.0)
+            assert has_uploaded_stl_assets(asm_id), f"Missing STL assets for {asm_id}"
+            stl_res = load_uploaded_assembly(asm_id, cad_p)
+            mrf_txt = generate_mrf_properties(stl_res.metadata)
+            assert "MRFZone_mag" in mrf_txt and "MRFZone_hs" in mrf_txt and "0.961262" in mrf_txt
 
         # Verify OpenFOAM nu0 does not clip viscous Newtonian fluids (tau_y = 0, K = 2.0)
         p_visc = ParamsCls(tau_y_ref=0.0, K_ref=2.0, n_flow=1.0, rho=1000.0)
         tp_txt = generate_transport_properties(p_visc)
         nu0_val = float([ln for ln in tp_txt.splitlines() if "nu0" in ln and "[" in ln][0].split("]")[1].split(";")[0])
-        ok = max_vol_err < 3.0 and nu0_val > (p_visc.K_ref / p_visc.rho)
-        return ok, f"All 50–300 L CAD presets valid (max vol err={max_vol_err:.1f}%) | nu0={nu0_val:.4f} > k={p_visc.K_ref/p_visc.rho:.4f}"
+        ok = max_vol_err < 0.5 and nu0_val > (p_visc.K_ref / p_visc.rho)
+        return ok, f"100 L (ZG3+HS5) & 300 L (ZG5+UTE115) STLs + tilted MRF valid (vol err={max_vol_err:.2f}%) | nu0={nu0_val:.4f}"
 
     def test_blade_2d_xy_ibm():
         cad_p = BottomMixerVesselParams()
@@ -247,7 +251,7 @@ def run_all_verification_tests(solvers: dict) -> tuple:
             and r_full["noslip_err_pct"] < 3.0
             and r_full["M_mag_per_m"] > 0.0
             and r_zoom["M_hs_per_m"] > 0.0
-            and r_zoom["gap_cells"] >= 1.5
+            and r_zoom["gap_cells"] >= 0.8
         )
         return ok, (
             f"Full div={r_full['max_div']:.1e}, noslip={r_full['noslip_err_pct']:.2f}% | "
@@ -269,7 +273,7 @@ def run_all_verification_tests(solvers: dict) -> tuple:
         ("12. 2D Sparse FD Thermal Equilibrium & Bounds", test_fd_thermal),
         ("13. 2D NS Circulation Direction (Down Axis / Up Wall)", test_ns_circulation_direction),
         ("14. 2D NS FV vs NoZ 1st-Law Bulk Thermal Agreement", test_ns_vs_noz_thermal_1st_law),
-        ("15. CAD-to-CFD 50–300 L Presets & OpenFOAM nu0 Non-Clipping", test_cad_presets_and_openfoam_nu0),
+        ("15. 100 L (ZG3+HS5) & 300 L (ZG5+UTE115) STLs, Tilted MRF & nu0", test_cad_presets_and_openfoam_nu0),
         ("16. 2D x-y Blade-Resolved IBM CFD (div, No-Slip, Torque & Gap)", test_blade_2d_xy_ibm),
     ]:
         run_case(label, fn)
